@@ -1,0 +1,26 @@
+{
+  "agentMode": "plan",
+  "altScreenMode": "always",
+  "colorScheme": "winter pine",
+  "model": "Orchestrator (Neon)",
+  "orchestrator": {
+    "planner": "Gemini 4 Neon (XHigh)"
+  },
+  "permissions": {
+    "allow": [
+      "command(ls)",
+      "command(echo)",
+      "command(printf)",
+      "command(cat)",
+      "command(grep)",
+      "command(head)",
+      "command(agy)"
+    ]
+  },
+  "pickerGrouping": "grouped",
+  "seasonalThemesOptIn": "winter-2026",
+  "verbosity": "high",
+  "voice": {
+    "voice": "Tari"
+  }
+}

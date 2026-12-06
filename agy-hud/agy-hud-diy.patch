@@ -1,0 +1,1394 @@
+diff --git a/src/antigravity-config-dir.ts b/src/antigravity-config-dir.ts
+index 1a55160..1e30e5b 100644
+--- a/src/antigravity-config-dir.ts
++++ b/src/antigravity-config-dir.ts
+@@ -1,3 +1,5 @@
++import * as fs from 'node:fs';
++import * as os from 'node:os';
+ import * as path from 'node:path';
+ 
+ function expandHomeDirPrefix(inputPath: string, homeDir: string): string {
+@@ -27,6 +29,51 @@ export function getHudPluginDir(homeDir: string): string {
+   return path.join(getAntigravityConfigDir(homeDir), 'plugins', 'agy-hud');
+ }
+ 
++/**
++ * Antigravity CLI may report `transcript_path` under `~/.gemini/antigravity/brain/...`
++ * even when the CLI writes transcripts to `~/.gemini/antigravity-cli/brain/...`.
++ * Fall back to the CLI config dir (or `conversationId`) when the reported file
++ * does not exist on disk.
++ */
++export function resolveAntigravityTranscriptPath(
++  transcriptPath: string,
++  conversationId?: string,
++  homeDir: string = os.homedir(),
++): string {
++  const trimmed = transcriptPath.trim();
++  if (trimmed && fs.existsSync(trimmed)) {
++    return trimmed;
++  }
++
++  const configDir = getAntigravityConfigDir(homeDir);
++  const normalized = trimmed.replaceAll('\\', '/');
++  const brainMarker = '/.gemini/antigravity/brain/';
++  const markerIndex = normalized.indexOf(brainMarker);
++  if (markerIndex !== -1) {
++    const relativeAfterBrain = normalized.slice(markerIndex + brainMarker.length);
++    const relativeSegments = relativeAfterBrain.split('/').filter(Boolean);
++    if (
++      relativeSegments.length > 0
++      && relativeSegments.every((seg) => seg !== '.' && seg !== '..')
++    ) {
++      const candidate = path.join(configDir, 'brain', ...relativeSegments);
++      if (fs.existsSync(candidate)) {
++        return candidate;
++      }
++    }
++  }
++
++  const safeId = conversationId?.trim();
++  if (safeId && /^[a-zA-Z0-9_-]+$/.test(safeId)) {
++    const candidate = path.join(configDir, 'brain', safeId, '.system_generated', 'logs', 'transcript.jsonl');
++    if (fs.existsSync(candidate)) {
++      return candidate;
++    }
++  }
++
++  return trimmed;
++}
++
+ /** Legacy Claude config discovery retained only for migrated config counters. */
+ export function getClaudeConfigDir(homeDir: string): string {
+   const envConfigDir = process.env.CLAUDE_CONFIG_DIR?.trim();
+diff --git a/src/antigravity/status.ts b/src/antigravity/status.ts
+index 6e507f6..73d2f09 100644
+--- a/src/antigravity/status.ts
++++ b/src/antigravity/status.ts
+@@ -78,6 +78,9 @@ function normalizeContextWindow(value: unknown): StdinData['context_window'] {
+     current_usage: normalizeCurrentUsage(value.current_usage),
+     used_percentage: value.used_percentage === null ? null : percentage(value.used_percentage),
+     remaining_percentage: value.remaining_percentage === null ? null : percentage(value.remaining_percentage),
++    compaction_threshold: value.compaction_threshold === null
++      ? null
++      : nonNegativeNumber(value.compaction_threshold ?? value.auto_compact_threshold),
+   };
+ }
+ 
+@@ -89,6 +92,7 @@ function normalizeQuota(value: unknown): StdinData['quota'] {
+   for (const [id, rawWindow] of Object.entries(value).slice(0, MAX_QUOTA_WINDOWS)) {
+     const safeId = sanitizeString(id);
+     if (!safeId || safeId.length > 128 || !isRecord(rawWindow)) continue;
++    if (rawWindow.disabled === true) continue;
+     const remainingFraction = finiteNumber(rawWindow.remaining_fraction);
+     if (remainingFraction === undefined || remainingFraction < 0 || remainingFraction > 1) continue;
+     result[safeId] = {
+@@ -190,7 +194,7 @@ export function normalizeStatusPayload(value: unknown): StdinData | null {
+     task_count: nonNegativeNumber(value.task_count),
+     subagents: normalizeSubagents(value.subagents),
+     terminal_width: nonNegativeNumber(value.terminal_width),
+-    execution_mode: stringValue(value.execution_mode),
++    execution_mode: stringValue(value.execution_mode) ?? stringValue(value.cycle_mode),
+     vim,
+   };
+   return removeUndefined(normalized) as StdinData;
+diff --git a/src/config.ts b/src/config.ts
+index a11c780..9bac6b9 100644
+--- a/src/config.ts
++++ b/src/config.ts
+@@ -129,6 +129,8 @@ export interface HudConfig {
+     showMemoryUsage: boolean;
+     showPromptCache: boolean;
+     promptCacheTtlSeconds: number;
++    showCacheHitRate: boolean;
++    contextWindowCap: number | null;
+     showSessionTokens: boolean;
+     showOutputStyle: boolean;
+     showSessionStartDate: boolean;
+@@ -207,6 +209,8 @@ export const DEFAULT_CONFIG: HudConfig = {
+     showMemoryUsage: false,
+     showPromptCache: false,
+     promptCacheTtlSeconds: 300,
++    showCacheHitRate: false,
++    contextWindowCap: null,
+     showSessionTokens: false,
+     showOutputStyle: false,
+     showSessionStartDate: false,
+@@ -452,6 +456,13 @@ function validateDurationSeconds(value: unknown, fallback: number): number {
+   return Math.floor(value);
+ }
+ 
++function validatePositiveTokenLimit(value: unknown): number | null {
++  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
++    return null;
++  }
++  return Math.floor(value);
++}
++
+ function validateOptionalPath(value: unknown): string {
+   return typeof value === 'string' ? value.trim() : '';
+ }
+@@ -627,6 +638,10 @@ export function mergeConfig(userConfig: Partial<HudConfig>): HudConfig {
+       migrated.display?.promptCacheTtlSeconds,
+       DEFAULT_CONFIG.display.promptCacheTtlSeconds,
+     ),
++    showCacheHitRate: typeof migrated.display?.showCacheHitRate === 'boolean'
++      ? migrated.display.showCacheHitRate
++      : DEFAULT_CONFIG.display.showCacheHitRate,
++    contextWindowCap: validatePositiveTokenLimit(migrated.display?.contextWindowCap),
+     showSessionTokens: typeof migrated.display?.showSessionTokens === 'boolean'
+       ? migrated.display.showSessionTokens
+       : DEFAULT_CONFIG.display.showSessionTokens,
+diff --git a/src/i18n/en.ts b/src/i18n/en.ts
+index 8a5080b..b7d0e1b 100644
+--- a/src/i18n/en.ts
++++ b/src/i18n/en.ts
+@@ -28,6 +28,7 @@ export const en: Messages = {
+   "format.at": "at",
+   "format.in": "in",
+   "format.cache": "cache",
++  "format.hit": "hit",
+   "format.out": "out",
+   "format.tok": "tok",
+   "format.tokPerSec": "tok/s",
+diff --git a/src/i18n/types.ts b/src/i18n/types.ts
+index 757f2ea..a9e2263 100644
+--- a/src/i18n/types.ts
++++ b/src/i18n/types.ts
+@@ -24,6 +24,7 @@ export type MessageKey =
+   | "format.at"
+   | "format.in"
+   | "format.cache"
++  | "format.hit"
+   | "format.out"
+   | "format.tok"
+   | "format.tokPerSec"
+diff --git a/src/i18n/zh-Hans.ts b/src/i18n/zh-Hans.ts
+index d7a3702..e0b403a 100644
+--- a/src/i18n/zh-Hans.ts
++++ b/src/i18n/zh-Hans.ts
+@@ -28,6 +28,7 @@ export const zhHans: Messages = {
+   "format.at": "",
+   "format.in": "输入",
+   "format.cache": "缓存",
++  "format.hit": "命中",
+   "format.out": "输出",
+   "format.tok": "令牌",
+   "format.tokPerSec": "tok/s",
+diff --git a/src/index.ts b/src/index.ts
+index 8452b1e..8d5c5e4 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -12,6 +12,7 @@ import { resolveEffortLevel } from "./effort.js";
+ import { applyContextWindowFallback } from "./context-cache.js";
+ import { getUsageFromExternalSnapshot } from "./external-usage.js";
+ import { setLanguage, t } from "./i18n/index.js";
++import { resolveAntigravityTranscriptPath } from "./antigravity-config-dir.js";
+ import type { RenderContext } from "./types.js";
+ 
+ export { getUsageFromExternalSnapshot } from "./external-usage.js";
+@@ -75,7 +76,10 @@ export async function main(overrides: Partial<MainDeps> = {}): Promise<void> {
+ 
+     const config = await deps.loadConfig();
+     setLanguage(config.language);
+-    const transcriptPath = stdin.transcript_path ?? "";
++    const transcriptPath = resolveAntigravityTranscriptPath(
++      stdin.transcript_path ?? "",
++      stdin.conversation_id ?? stdin.session_id,
++    );
+     const transcript: RenderContext['transcript'] = needsTranscript(config)
+       ? await deps.parseTranscript(transcriptPath)
+       : { tools: [], agents: [], todos: [], skills: [], mcpServers: [] };
+@@ -167,6 +171,7 @@ function needsTranscript(config: RenderContext['config']): boolean {
+     || display.showDuration
+     || display.showCost
+     || display.showPromptCache
++    || display.showCacheHitRate
+     || display.showSessionTokens
+     || display.showSessionStartDate
+     || display.showLastResponseAt
+diff --git a/src/render/lines/identity.ts b/src/render/lines/identity.ts
+index 1ca7e19..4a54aed 100644
+--- a/src/render/lines/identity.ts
++++ b/src/render/lines/identity.ts
+@@ -1,7 +1,7 @@
+ import type { RenderContext } from "../../types.js";
+ import {
+-  getContextPercent,
+-  getBufferedPercent,
++  getEffectiveContextPercent,
++  getEffectiveContextWindowSize,
+   getTotalTokens,
+ } from "../../stdin.js";
+ import { coloredBar, label, getContextColor, RESET } from "../colors.js";
+@@ -16,8 +16,9 @@ export function renderIdentityLine(
+   ctx: RenderContext,
+   alignLabels = false,
+ ): string {
+-  const rawPercent = getContextPercent(ctx.stdin);
+-  const bufferedPercent = getBufferedPercent(ctx.stdin);
++  const cap = ctx.config?.display?.contextWindowCap;
++  const rawPercent = getEffectiveContextPercent(ctx.stdin, cap, false);
++  const bufferedPercent = getEffectiveContextPercent(ctx.stdin, cap, true);
+   const autocompactMode = ctx.config?.display?.autocompactBuffer ?? "enabled";
+   const percent = autocompactMode === "disabled" ? rawPercent : bufferedPercent;
+   const colors = ctx.config?.colors;
+@@ -83,11 +84,15 @@ function isAwaitingFirstResponse(ctx: RenderContext): boolean {
+ }
+ 
+ function formatAwaitingContextValue(ctx: RenderContext): string {
+-  const size = ctx.stdin.context_window?.context_window_size ?? 0;
++  const size = getEffectiveContextWindowSize(ctx.stdin, ctx.config?.display?.contextWindowCap);
+   const capacity = size > 0 ? ` / ${formatTokens(size)}` : '';
+   return `--${capacity} · ${t('status.awaitingFirstResponse')}`;
+ }
+ 
++function formatPercent(value: number): string {
++  return Number.isInteger(value) ? String(value) : Number(value.toFixed(1)).toString();
++}
++
+ function formatTokens(n: number): string {
+   if (n >= 1000000) {
+     return `${(n / 1000000).toFixed(1)}M`;
+@@ -104,7 +109,7 @@ function formatContextValue(
+   mode: "percent" | "tokens" | "remaining" | "both",
+ ): string {
+   const totalTokens = getTotalTokens(ctx.stdin);
+-  const size = ctx.stdin.context_window?.context_window_size ?? 0;
++  const size = getEffectiveContextWindowSize(ctx.stdin, ctx.config?.display?.contextWindowCap);
+ 
+   if (mode === "tokens") {
+     if (size > 0) {
+@@ -115,14 +120,14 @@ function formatContextValue(
+ 
+   if (mode === "both") {
+     if (size > 0) {
+-      return `${percent}% (${formatTokens(totalTokens)}/${formatTokens(size)})`;
++      return `${formatPercent(percent)}% (${formatTokens(totalTokens)}/${formatTokens(size)})`;
+     }
+-    return `${percent}%`;
++    return `${formatPercent(percent)}%`;
+   }
+ 
+   if (mode === "remaining") {
+-    return `${Math.max(0, 100 - percent)}%`;
++    return `${formatPercent(Math.max(0, 100 - percent))}%`;
+   }
+ 
+-  return `${percent}%`;
++  return `${formatPercent(percent)}%`;
+ }
+diff --git a/src/render/lines/prompt-cache.ts b/src/render/lines/prompt-cache.ts
+index 219dc44..775ce8d 100644
+--- a/src/render/lines/prompt-cache.ts
++++ b/src/render/lines/prompt-cache.ts
+@@ -1,7 +1,31 @@
+-import type { RenderContext } from '../../types.js';
++import type { RenderContext, SessionTokenUsage } from '../../types.js';
+ import { getContextColor, RESET, label, warning as warningColor } from '../colors.js';
+ import { t } from '../../i18n/index.js';
+ 
++export interface CacheHitRate {
++  percent: number;
++  cacheReadTokens: number;
++  totalInputTokens: number;
++}
++
++export function getSessionCacheHitRate(sessionTokens?: SessionTokenUsage): CacheHitRate | null {
++  if (!sessionTokens) {
++    return null;
++  }
++
++  const inputTokens = Math.max(0, Number.isFinite(sessionTokens.inputTokens) ? sessionTokens.inputTokens : 0);
++  const cacheCreationTokens = Math.max(0, Number.isFinite(sessionTokens.cacheCreationTokens) ? sessionTokens.cacheCreationTokens : 0);
++  const cacheReadTokens = Math.max(0, Number.isFinite(sessionTokens.cacheReadTokens) ? sessionTokens.cacheReadTokens : 0);
++  const totalInputTokens = inputTokens + cacheCreationTokens + cacheReadTokens;
++
++  if (totalInputTokens <= 0) {
++    return null;
++  }
++
++  const percent = Math.min(100, Math.max(0, (cacheReadTokens / totalInputTokens) * 100));
++  return { percent, cacheReadTokens, totalInputTokens };
++}
++
+ function getPromptCacheWarningSeconds(ttlSeconds: number): number {
+   return Math.min(ttlSeconds, Math.max(60, Math.floor(ttlSeconds / 5)));
+ }
+@@ -39,31 +63,73 @@ export function formatPromptCacheCountdown(remainingMs: number): string {
+   return `${minutes}m ${seconds}s`;
+ }
+ 
++function formatCacheTokens(n: number): string {
++  if (n >= 1_000_000) {
++    return `${(n / 1_000_000).toFixed(1)}M`;
++  }
++  if (n >= 1000) {
++    return `${(n / 1000).toFixed(0)}k`;
++  }
++  return String(n);
++}
++
++function colorCacheHitRate(
++  value: string,
++  percent: number,
++  ctx: RenderContext,
++): string {
++  if (percent >= 70) {
++    return `${getContextColor(0, ctx.config?.colors)}${value}${RESET}`;
++  }
++  if (percent >= 30) {
++    return warningColor(value, ctx.config?.colors);
++  }
++  return label(value, ctx.config?.colors);
++}
++
+ export function renderPromptCacheLine(ctx: RenderContext, now: number = Date.now()): string | null {
+   const display = ctx.config?.display;
+-  if (!display?.showPromptCache) {
++  if (!display?.showPromptCache && !display?.showCacheHitRate) {
+     return null;
+   }
+ 
+-  const lastAssistantResponseAt = ctx.transcript.lastAssistantResponseAt;
+-  if (!lastAssistantResponseAt || Number.isNaN(lastAssistantResponseAt.getTime())) {
++  const parts: string[] = [];
++
++  if (display?.showCacheHitRate) {
++    const hit = getSessionCacheHitRate(ctx.transcript.sessionTokens);
++    if (hit) {
++      const pct = hit.percent.toFixed(1).replace(/\.0$/, '');
++      const hitText = `${t('format.hit')} ${pct}%`;
++      const ratioText = `(${formatCacheTokens(hit.cacheReadTokens)}/${formatCacheTokens(hit.totalInputTokens)})`;
++      parts.push(`${colorCacheHitRate(hitText, hit.percent, ctx)} ${label(ratioText, ctx.config?.colors)}`);
++    }
++  }
++
++  if (display?.showPromptCache) {
++    const lastAssistantResponseAt = ctx.transcript.lastAssistantResponseAt;
++    if (lastAssistantResponseAt && !Number.isNaN(lastAssistantResponseAt.getTime())) {
++      const ttlSeconds = (
++        typeof display.promptCacheTtlSeconds === 'number'
++        && Number.isFinite(display.promptCacheTtlSeconds)
++        && display.promptCacheTtlSeconds > 0
++      )
++        ? Math.floor(display.promptCacheTtlSeconds)
++        : 300;
++
++      const remainingMs = (lastAssistantResponseAt.getTime() + ttlSeconds * 1000) - now;
++      const state = remainingMs <= 0
++        ? 'expired'
++        : remainingMs <= getPromptCacheWarningSeconds(ttlSeconds) * 1000
++          ? 'warning'
++          : 'active';
++
++      parts.push(colorPromptCacheValue(`⏱ ${formatPromptCacheCountdown(remainingMs)}`, state, ctx));
++    }
++  }
++
++  if (parts.length === 0) {
+     return null;
+   }
+ 
+-  const ttlSeconds = (
+-    typeof display.promptCacheTtlSeconds === 'number'
+-    && Number.isFinite(display.promptCacheTtlSeconds)
+-    && display.promptCacheTtlSeconds > 0
+-  )
+-    ? Math.floor(display.promptCacheTtlSeconds)
+-    : 300;
+-
+-  const remainingMs = (lastAssistantResponseAt.getTime() + ttlSeconds * 1000) - now;
+-  const state = remainingMs <= 0
+-    ? 'expired'
+-    : remainingMs <= getPromptCacheWarningSeconds(ttlSeconds) * 1000
+-      ? 'warning'
+-      : 'active';
+-
+-  return `${label(t('label.promptCache'), ctx.config?.colors)} ${colorPromptCacheValue(`⏱ ${formatPromptCacheCountdown(remainingMs)}`, state, ctx)}`;
++  return `${label(t('label.promptCache'), ctx.config?.colors)} ${parts.join(' · ')}`;
+ }
+diff --git a/src/render/lines/usage.ts b/src/render/lines/usage.ts
+index 28843fb..9b097a0 100644
+--- a/src/render/lines/usage.ts
++++ b/src/render/lines/usage.ts
+@@ -139,22 +139,87 @@ export function renderUsageLine(
+   return `${usageLabel} ${fiveHourPart}`;
+ }
+ 
++function detectModelQuotaPool(stdin: RenderContext['stdin']): 'gemini' | '3p' | null {
++  const identity = `${stdin.model?.id ?? ''} ${stdin.model?.display_name ?? ''}`;
++  if (/\b(claude|opus|sonnet|haiku|gpt|o[134]|openai|anthropic)\b/i.test(identity)) {
++    return '3p';
++  }
++  if (/\b(gemini|orchestrator)\b/i.test(identity)) {
++    return 'gemini';
++  }
++  return null;
++}
++
++function classifyQuotaWindowPool(id: string): 'gemini' | '3p' | null {
++  if (/^3p(?:[-_\s]|$)/i.test(id)) {
++    return '3p';
++  }
++  if (/^gemini(?:[-_\s]|$)/i.test(id)) {
++    return 'gemini';
++  }
++  return null;
++}
++
++function quotaWindowSortRank(id: string): number {
++  if (/\b(5h|five[-_ ]?hour)\b/i.test(id) || /(?:^|[-_])5h(?:$|[-_])/i.test(id)) {
++    return 0;
++  }
++  if (/\b(weekly|7d|seven[-_ ]?day)\b/i.test(id) || /(?:^|[-_])(weekly|7d)(?:$|[-_])/i.test(id)) {
++    return 1;
++  }
++  return 2;
++}
++
++function selectNativeQuotaWindows<T extends { id: string }>(
++  windows: T[],
++  stdin: RenderContext['stdin'],
++): T[] {
++  const activePool = detectModelQuotaPool(stdin);
++  if (activePool) {
++    const matched = windows.filter((window) => classifyQuotaWindowPool(window.id) === activePool);
++    if (matched.length > 0) {
++      return [...matched]
++        .sort((a, b) => quotaWindowSortRank(a.id) - quotaWindowSortRank(b.id))
++        .slice(0, 2);
++    }
++  }
++  return windows.slice(0, 2);
++}
++
+ function renderNativeQuota(ctx: RenderContext, alignLabels: boolean): string | null {
+   const windows = ctx.usageData?.quotaWindows;
+   if (!windows?.length) return null;
++  const selected = selectNativeQuotaWindows(windows, ctx.stdin);
+   const colors = ctx.config?.colors;
+   const display = ctx.config?.display;
+   const timeFormat: TimeFormatMode = display?.timeFormat ?? 'relative';
++
++  if (display?.usageCompact) {
++    const usageValueMode = display?.usageValue ?? 'remaining';
++    const compactRendered = selected.map((window) => {
++      const remaining = Math.min(100, Math.max(0, window.remainingPercent));
++      const used = 100 - remaining;
++      const shown = usageValueMode === 'percent' ? used : remaining;
++      const reset = formatResetTime(window.resetAt, timeFormat);
++      const styledLabel = label(`${compactQuotaWindowLabel(window.id)}:`, colors);
++      const coloredPercent = `${getQuotaColor(used, colors)}${formatPercent(shown)}%${RESET}`;
++      return reset
++        ? `${styledLabel} ${coloredPercent} ${label(`(${reset})`, colors)}`
++        : `${styledLabel} ${coloredPercent}`;
++    });
++    return compactRendered.join(' / ');
++  }
++
+   const showResetLabel = display?.showResetLabel ?? true;
+   const quotaLabel = progressLabel('label.quota', colors, alignLabels);
+   const barWidth = getAdaptiveBarWidth();
+ 
+-  const rendered = windows.slice(0, 2).map((window) => {
++  const rendered = selected.map((window) => {
+     const remaining = Math.min(100, Math.max(0, window.remainingPercent));
+     const used = 100 - remaining;
+     const reset = formatResetTime(window.resetAt, timeFormat);
+     const resetKey = timeFormat === 'absolute' ? 'format.resets' : 'format.resetsIn';
+-    const windowLabel = windows.length > 1
++    const windowLabel = selected.length > 1
+       ? `${label(humanizeQuotaId(window.id), colors)} `
+       : '';
+     const bar = display?.usageBarEnabled === false ? '' : `${quotaBar(used, barWidth, colors)} `;
+@@ -173,8 +238,24 @@ function formatPercent(value: number): string {
+   return value.toFixed(1).replace(/\.0$/, '');
+ }
+ 
++function compactQuotaWindowLabel(value: string): string {
++  if (/(?:^|[-_\s])(5h|five[-_ ]?hour)(?:$|[-_\s])/i.test(value)) {
++    return '5h';
++  }
++  if (/(?:^|[-_\s])(weekly|7d|seven[-_ ]?day)(?:$|[-_\s])/i.test(value)) {
++    return '7d';
++  }
++  if (/(?:^|[-_\s])daily(?:$|[-_\s])/i.test(value)) {
++    return '1d';
++  }
++  return humanizeQuotaId(value);
++}
++
+ function humanizeQuotaId(value: string): string {
+-  return value.replace(/[-_]+/g, ' ');
++  return value
++    .replace(/[-_]+/g, ' ')
++    .replace(/^3p\b/i, 'Claude/GPT')
++    .replace(/^gemini\b/i, 'Gemini');
+ }
+ 
+ function formatCompactWindowPart(
+diff --git a/src/render/session-line.ts b/src/render/session-line.ts
+index 87ba7cd..bb9ade1 100644
+--- a/src/render/session-line.ts
++++ b/src/render/session-line.ts
+@@ -1,6 +1,6 @@
+ import type { RenderContext } from '../types.js';
+ import { isLimitReached } from '../types.js';
+-import { getContextPercent, getBufferedPercent, getModelName, formatModelName, getProviderLabel, getTotalTokens, shouldHideUsage } from '../stdin.js';
++import { getEffectiveContextPercent, getEffectiveContextWindowSize, getModelName, formatModelName, getProviderLabel, getTotalTokens, shouldHideUsage } from '../stdin.js';
+ import { getOutputSpeed } from '../speed-tracker.js';
+ import { coloredBar, critical, git as gitColor, gitBranch as gitBranchColor, label, model as modelColor, project as projectColor, getContextColor, getQuotaColor, quotaBar, custom as customColor, RESET } from './colors.js';
+ import { getAdaptiveBarWidth } from '../utils/terminal.js';
+@@ -21,8 +21,9 @@ const DEBUG = process.env.DEBUG?.includes('claude-hud') || process.env.DEBUG ===
+ export function renderSessionLine(ctx: RenderContext): string {
+   const model = formatModelName(getModelName(ctx.stdin), ctx.config?.display?.modelFormat, ctx.config?.display?.modelOverride);
+ 
+-  const rawPercent = getContextPercent(ctx.stdin);
+-  const bufferedPercent = getBufferedPercent(ctx.stdin);
++  const cap = ctx.config?.display?.contextWindowCap;
++  const rawPercent = getEffectiveContextPercent(ctx.stdin, cap, false);
++  const bufferedPercent = getEffectiveContextPercent(ctx.stdin, cap, true);
+   const autocompactMode = ctx.config?.display?.autocompactBuffer ?? 'enabled';
+   const percent = autocompactMode === 'disabled' ? rawPercent : bufferedPercent;
+ 
+@@ -352,9 +353,13 @@ function formatTokens(n: number): string {
+   return n.toString();
+ }
+ 
++function formatPercent(value: number): string {
++  return Number.isInteger(value) ? String(value) : Number(value.toFixed(1)).toString();
++}
++
+ function formatContextValue(ctx: RenderContext, percent: number, mode: 'percent' | 'tokens' | 'remaining' | 'both'): string {
+   const totalTokens = getTotalTokens(ctx.stdin);
+-  const size = ctx.stdin.context_window?.context_window_size ?? 0;
++  const size = getEffectiveContextWindowSize(ctx.stdin, ctx.config?.display?.contextWindowCap);
+ 
+   if (mode === 'tokens') {
+     if (size > 0) {
+@@ -365,16 +370,16 @@ function formatContextValue(ctx: RenderContext, percent: number, mode: 'percent'
+ 
+   if (mode === 'both') {
+     if (size > 0) {
+-      return `${percent}% (${formatTokens(totalTokens)}/${formatTokens(size)})`;
++      return `${formatPercent(percent)}% (${formatTokens(totalTokens)}/${formatTokens(size)})`;
+     }
+-    return `${percent}%`;
++    return `${formatPercent(percent)}%`;
+   }
+ 
+   if (mode === 'remaining') {
+-    return `${Math.max(0, 100 - percent)}%`;
++    return `${formatPercent(Math.max(0, 100 - percent))}%`;
+   }
+ 
+-  return `${percent}%`;
++  return `${formatPercent(percent)}%`;
+ }
+ 
+ function formatCompactWindowPart(
+diff --git a/src/stdin.ts b/src/stdin.ts
+index 52f51ed..c1a688b 100644
+--- a/src/stdin.ts
++++ b/src/stdin.ts
+@@ -195,6 +195,95 @@ export function getBufferedPercent(stdin: StdinData): number {
+   return Math.min(100, Math.round(((totalTokens + buffer) / size) * 100));
+ }
+ 
++export function parseAutoCompactOverrideEnv(
++  raw?: string,
++): { tokens?: number; percent?: number } | null {
++  const trimmed = raw?.trim();
++  if (!trimmed) {
++    return null;
++  }
++
++  const percentMatch = trimmed.match(/^(\d+(?:\.\d+)?)%$/);
++  if (percentMatch) {
++    const percent = Number.parseFloat(percentMatch[1]);
++    return Number.isFinite(percent) && percent > 0 && percent <= 100
++      ? { percent }
++      : null;
++  }
++
++  const tokenMatch = trimmed.match(/^(\d+(?:\.\d+)?)([km])?$/i);
++  if (!tokenMatch) {
++    return null;
++  }
++
++  const num = Number.parseFloat(tokenMatch[1]);
++  const suffix = tokenMatch[2]?.toLowerCase();
++  const multiplier = suffix === 'm' ? 1_000_000 : suffix === 'k' ? 1000 : 1;
++  const tokens = Math.floor(num * multiplier);
++  return Number.isFinite(tokens) && tokens > 0 ? { tokens } : null;
++}
++
++export function getEffectiveContextWindowSize(
++  stdin: StdinData,
++  contextWindowCap?: number | null,
++): number {
++  const nativeSize = stdin.context_window?.context_window_size ?? 0;
++  let candidate: number | null = null;
++
++  if (typeof contextWindowCap === 'number' && Number.isFinite(contextWindowCap) && contextWindowCap > 0) {
++    candidate = Math.floor(contextWindowCap);
++  } else {
++    const threshold = stdin.context_window?.compaction_threshold;
++    if (typeof threshold === 'number' && Number.isFinite(threshold) && threshold > 0) {
++      candidate = Math.floor(threshold);
++    } else {
++      const override = parseAutoCompactOverrideEnv(process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE);
++      if (override?.tokens) {
++        candidate = override.tokens;
++      } else if (override?.percent && nativeSize > 0) {
++        candidate = Math.floor(nativeSize * (override.percent / 100));
++      }
++    }
++  }
++
++  if (candidate !== null && Number.isFinite(candidate) && candidate > 0) {
++    return nativeSize > 0 ? Math.min(nativeSize, candidate) : candidate;
++  }
++
++  return nativeSize;
++}
++
++export function getEffectiveContextPercent(
++  stdin: StdinData,
++  contextWindowCap?: number | null,
++  buffered = false,
++): number {
++  const nativeSize = stdin.context_window?.context_window_size ?? 0;
++  const effectiveSize = getEffectiveContextWindowSize(stdin, contextWindowCap);
++
++  if (effectiveSize <= 0 || effectiveSize === nativeSize) {
++    return buffered ? getBufferedPercent(stdin) : getContextPercent(stdin);
++  }
++
++  const nativePercent = getNativePercent(stdin);
++  if (nativePercent !== null && nativeSize > 0) {
++    return Math.min(100, Math.max(0, Math.round(((nativePercent * nativeSize) / effectiveSize) * 10) / 10));
++  }
++
++  const totalTokens = getTotalTokens(stdin);
++  if (!buffered) {
++    return Math.min(100, Math.max(0, Math.round((totalTokens / effectiveSize) * 1000) / 10));
++  }
++
++  const rawRatio = totalTokens / effectiveSize;
++  const LOW = 0.05;
++  const HIGH = 0.50;
++  const scale = Math.min(1, Math.max(0, (rawRatio - LOW) / (HIGH - LOW)));
++  const buffer = effectiveSize * AUTOCOMPACT_BUFFER_PERCENT * scale;
++
++  return Math.min(100, Math.max(0, Math.round(((totalTokens + buffer) / effectiveSize) * 1000) / 10));
++}
++
+ // Enterprise plan alias → human-readable display name
+ const ENTERPRISE_ALIAS_LABELS: Record<string, string> = {
+   opusplan: 'Claude Opus',
+diff --git a/src/transcript.ts b/src/transcript.ts
+index d26ab2a..c8db157 100644
+--- a/src/transcript.ts
++++ b/src/transcript.ts
+@@ -14,6 +14,12 @@ interface TranscriptLine {
+   status?: string;
+   source?: string;
+   step_index?: number;
++  input_tokens?: number;
++  output_tokens?: number;
++  cache_creation_tokens?: number;
++  cache_creation_input_tokens?: number;
++  cache_read_tokens?: number;
++  cache_read_input_tokens?: number;
+   tool_calls?: AntigravityToolCall[];
+   subtype?: string;
+   operation?: string;
+@@ -87,7 +93,7 @@ interface TranscriptCacheFile {
+   data: SerializedTranscriptData;
+ }
+ 
+-const TRANSCRIPT_CACHE_VERSION = 7;
++const TRANSCRIPT_CACHE_VERSION = 8;
+ const MAX_TRANSCRIPT_READ_BYTES = 2 * 1024 * 1024;
+ const MAX_TRANSCRIPT_PREFIX_BYTES = 64 * 1024;
+ 
+@@ -301,6 +307,7 @@ export async function parseTranscript(transcriptPath: string): Promise<Transcrip
+     cacheCreationTokens: 0,
+     cacheReadTokens: 0,
+   };
++  const antigravityStepUsage = new Map<number, SessionTokenUsage>();
+   let lastUsageKey: string | undefined;
+ 
+   let parsedCleanly = false;
+@@ -335,6 +342,24 @@ export async function parseTranscript(transcriptPath: string): Promise<Transcrip
+             mcpServers,
+             result,
+           );
++          const agyUsage = extractAntigravityUsage(entry);
++          if (agyUsage) {
++            if (typeof entry.step_index === 'number' && Number.isFinite(entry.step_index)) {
++              antigravityStepUsage.set(entry.step_index, agyUsage);
++              lastUsageKey = undefined;
++            } else {
++              const key = `agy|${agyUsage.inputTokens}|${agyUsage.outputTokens}|${agyUsage.cacheCreationTokens}|${agyUsage.cacheReadTokens}`;
++              if (key !== lastUsageKey) {
++                sessionTokens.inputTokens += agyUsage.inputTokens;
++                sessionTokens.outputTokens += agyUsage.outputTokens;
++                sessionTokens.cacheCreationTokens += agyUsage.cacheCreationTokens;
++                sessionTokens.cacheReadTokens += agyUsage.cacheReadTokens;
++              }
++              lastUsageKey = key;
++            }
++          } else {
++            lastUsageKey = undefined;
++          }
+           continue;
+         }
+         if (entry.type === 'custom-title' && typeof entry.customTitle === 'string') {
+@@ -419,6 +444,13 @@ export async function parseTranscript(transcriptPath: string): Promise<Transcrip
+   result.todos = latestTodos;
+   result.skills = Array.from(skills).slice(-20);
+   result.mcpServers = Array.from(mcpServers).slice(-20);
++  for (const stepUsage of antigravityStepUsage.values()) {
++    sessionTokens.inputTokens += stepUsage.inputTokens;
++    sessionTokens.outputTokens += stepUsage.outputTokens;
++    sessionTokens.cacheCreationTokens += stepUsage.cacheCreationTokens;
++    sessionTokens.cacheReadTokens += stepUsage.cacheReadTokens;
++  }
++
+   result.sessionName = customTitle ?? latestSlug;
+   // A tail-only parse cannot produce a truthful cumulative token total.
+   // Hide it instead of presenting a plausible but under-counted value.
+@@ -432,6 +464,26 @@ export async function parseTranscript(transcriptPath: string): Promise<Transcrip
+   return result;
+ }
+ 
++function extractAntigravityUsage(entry: TranscriptLine): SessionTokenUsage | null {
++  if (
++    entry.input_tokens === undefined
++    && entry.output_tokens === undefined
++    && entry.cache_creation_tokens === undefined
++    && entry.cache_creation_input_tokens === undefined
++    && entry.cache_read_tokens === undefined
++    && entry.cache_read_input_tokens === undefined
++  ) {
++    return null;
++  }
++
++  return {
++    inputTokens: normalizeTokenCount(entry.input_tokens),
++    outputTokens: normalizeTokenCount(entry.output_tokens),
++    cacheCreationTokens: normalizeTokenCount(entry.cache_creation_tokens ?? entry.cache_creation_input_tokens),
++    cacheReadTokens: normalizeTokenCount(entry.cache_read_tokens ?? entry.cache_read_input_tokens),
++  };
++}
++
+ function isAntigravityEntry(entry: TranscriptLine): boolean {
+   return typeof entry.created_at === 'string'
+     || typeof entry.step_index === 'number'
+diff --git a/src/types.ts b/src/types.ts
+index ff1a26b..64d3143 100644
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -28,6 +28,7 @@ export interface StdinData {
+     } | null;
+     used_percentage?: number | null;
+     remaining_percentage?: number | null;
++    compaction_threshold?: number | null;
+   };
+   cost?: {
+     total_cost_usd?: number | null;
+@@ -43,6 +44,7 @@ export interface StdinData {
+     remaining_fraction?: number | null;
+     reset_time?: string | null;
+     reset_in_seconds?: number | null;
++    disabled?: boolean;
+   }> | null;
+   agent_state?: string;
+   vcs?: {
+diff --git a/tests/antigravity-paths.test.js b/tests/antigravity-paths.test.js
+index 9662dbf..0e3f35d 100644
+--- a/tests/antigravity-paths.test.js
++++ b/tests/antigravity-paths.test.js
+@@ -1,11 +1,14 @@
+ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import os from 'node:os';
+ import path from 'node:path';
+ 
+ import {
+   getAntigravityConfigDir,
+   getAntigravitySettingsPath,
+   getHudPluginDir,
++  resolveAntigravityTranscriptPath,
+ } from '../dist/antigravity-config-dir.js';
+ import { _parseAntigravityVersion } from '../dist/version.js';
+ 
+@@ -50,3 +53,50 @@ test('parses Antigravity CLI semantic versions', () => {
+   assert.equal(_parseAntigravityVersion('agy 1.2.0-beta.1+abc123'), '1.2.0-beta.1+abc123');
+   assert.equal(_parseAntigravityVersion(''), undefined);
+ });
++
++test('resolveAntigravityTranscriptPath maps missing antigravity/brain path to antigravity-cli and conversationId fallback', () => {
++  const originalAgyDir = process.env.ANTIGRAVITY_CONFIG_DIR;
++  const originalClaudeDir = process.env.CLAUDE_CONFIG_DIR;
++  delete process.env.ANTIGRAVITY_CONFIG_DIR;
++  delete process.env.CLAUDE_CONFIG_DIR;
++
++  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-paths-'));
++  try {
++    const convId = '4a2a308e-6c1f-4f63-85c4-1fa0214ac9af';
++    const realTranscript = path.join(
++      tempHome,
++      '.gemini',
++      'antigravity-cli',
++      'brain',
++      convId,
++      '.system_generated',
++      'logs',
++      'transcript.jsonl',
++    );
++    fs.mkdirSync(path.dirname(realTranscript), { recursive: true });
++    fs.writeFileSync(realTranscript, '{}\n', 'utf8');
++
++    const reportedBuggyPath = path.join(
++      tempHome,
++      '.gemini',
++      'antigravity',
++      'brain',
++      convId,
++      '.system_generated',
++      'logs',
++      'transcript.jsonl',
++    );
++    assert.equal(resolveAntigravityTranscriptPath(reportedBuggyPath, undefined, tempHome), realTranscript);
++    assert.equal(resolveAntigravityTranscriptPath('', convId, tempHome), realTranscript);
++
++    const traversalPath = path.join(tempHome, '.gemini', 'antigravity', 'brain', '..', 'secret.jsonl');
++    assert.equal(resolveAntigravityTranscriptPath(traversalPath, undefined, tempHome), traversalPath);
++
++    const missingPath = '/tmp/nonexistent-test-transcript-12345.jsonl';
++    assert.equal(resolveAntigravityTranscriptPath(missingPath, undefined, tempHome), missingPath);
++  } finally {
++    fs.rmSync(tempHome, { recursive: true, force: true });
++    restoreEnv('ANTIGRAVITY_CONFIG_DIR', originalAgyDir);
++    restoreEnv('CLAUDE_CONFIG_DIR', originalClaudeDir);
++  }
++});
+diff --git a/tests/antigravity-render.test.js b/tests/antigravity-render.test.js
+index 32662d4..616a75b 100644
+--- a/tests/antigravity-render.test.js
++++ b/tests/antigravity-render.test.js
+@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
+ 
+ import { DEFAULT_CONFIG } from '../dist/config.js';
+ import { setLanguage } from '../dist/i18n/index.js';
++import { render } from '../dist/render/index.js';
+ import { renderEnvironmentLine, renderIdentityLine, renderProjectLine, renderUsageLine } from '../dist/render/lines/index.js';
+ import { renderSessionLine } from '../dist/render/session-line.js';
+ import { getUsageFromStdin } from '../dist/stdin.js';
+@@ -176,3 +177,164 @@ test('compact layout labels native non-git VCS correctly', () => {
+   assert.match(line, /jj:\(main\*\)/);
+   assert.doesNotMatch(line, /git:\(main\*\)/);
+ });
++
++test('native quota selects Gemini buckets for Gemini and Orchestrator models when 3p comes first', () => {
++  setLanguage('en');
++  const reset = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
++  const quota = {
++    '3p-5h': { remaining_fraction: 1, reset_time: reset },
++    '3p-weekly': { remaining_fraction: 0.81, reset_time: reset },
++    'gemini-weekly': { remaining_fraction: 0.89, reset_time: reset },
++    'gemini-5h': { remaining_fraction: 0.98, reset_time: reset },
++  };
++
++  for (const model of [
++    { id: 'gemini-4-neon-xhigh', display_name: 'Gemini 4 Neon (XHigh)' },
++    { id: 'gemini-pro-orchestrator-neon', display_name: 'Orchestrator (Neon)' },
++  ]) {
++    const line = stripAnsi(renderUsageLine(context({ model, quota })) ?? '');
++    assert.match(line, /Gemini 5h .*Remaining 98%/);
++    assert.match(line, /Gemini weekly .*Remaining 89%/);
++    assert.doesNotMatch(line, /3p|Claude\/GPT/);
++  }
++});
++
++test('native quota selects 3p buckets and formats label for Claude models', () => {
++  setLanguage('en');
++  const reset = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
++  const ctx = context({
++    model: { id: 'claude-opus-5-5-high', display_name: 'Claude Opus 5.5 (High)' },
++    quota: {
++      '3p-5h': { remaining_fraction: 1, reset_time: reset },
++      '3p-weekly': { remaining_fraction: 0.81, reset_time: reset },
++      'gemini-5h': { remaining_fraction: 0.98, reset_time: reset },
++      'gemini-weekly': { remaining_fraction: 0.89, reset_time: reset },
++    },
++  });
++  const line = stripAnsi(renderUsageLine(ctx) ?? '');
++  assert.match(line, /Claude\/GPT 5h .*Remaining 100%/);
++  assert.match(line, /Claude\/GPT weekly .*Remaining 81%/);
++  assert.doesNotMatch(line, /Gemini/);
++});
++
++test('contextWindowCap caps 1M context to 512k and scales percent while keeping 200k untouched', () => {
++  setLanguage('en');
++  const geminiCtx = context({
++    context_window: {
++      context_window_size: 1048576,
++      used_percentage: 7.819557189941406,
++      current_usage: { input_tokens: 16176, cache_read_input_tokens: 63966 },
++    },
++  }, { contextWindowCap: 512000, contextValue: 'both' });
++  const geminiLine = stripAnsi(renderIdentityLine(geminiCtx));
++  assert.match(geminiLine, /16% \(80k\/512k\)/);
++
++  const claudeCtx = context({
++    context_window: {
++      context_window_size: 200000,
++      used_percentage: 25,
++      current_usage: { input_tokens: 50000 },
++    },
++  }, { contextWindowCap: 512000, contextValue: 'both' });
++  const claudeLine = stripAnsi(renderIdentityLine(claudeCtx));
++  assert.match(claudeLine, /25% \(50k\/200k\)/);
++});
++
++test('identity line formats long native decimal percentages cleanly to 1 decimal place', () => {
++  setLanguage('en');
++  const ctx = context({
++    context_window: {
++      context_window_size: 1048576,
++      used_percentage: 7.819557189941406,
++      current_usage: { input_tokens: 16176, cache_read_input_tokens: 63966 },
++    },
++  }, { contextValue: 'both' });
++  const line = stripAnsi(renderIdentityLine(ctx));
++  assert.match(line, /7\.8% \(80k\/1\.0M\)/);
++});
++
++test('native quota supports usageCompact in remaining and percent modes and for daily/custom buckets', () => {
++  setLanguage('en');
++  const reset = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
++  const quota = {
++    'gemini-5h': { remaining_fraction: 0.98, reset_time: reset },
++    'gemini-weekly': { remaining_fraction: 0.89, reset_time: reset },
++  };
++  const model = { id: 'gemini-4-neon-xhigh', display_name: 'Gemini 4 Neon (XHigh)' };
++
++  const remainingLine = stripAnsi(renderUsageLine(context({ model, quota }, {
++    usageCompact: true,
++    usageValue: 'remaining',
++  })) ?? '');
++  assert.match(remainingLine, /^5h: 98% \([^)]+\) \/ 7d: 89% \([^)]+\)$/);
++  assert.doesNotMatch(remainingLine, /Quota|Gemini|Remaining|resets in|[█░]/);
++
++  const usedLine = stripAnsi(renderUsageLine(context({ model, quota }, {
++    usageCompact: true,
++    usageValue: 'percent',
++  })) ?? '');
++  assert.match(usedLine, /^5h: 2% \([^)]+\) \/ 7d: 11% \([^)]+\)$/);
++
++  const customLine = stripAnsi(renderUsageLine(context({
++    quota: {
++      daily: { remaining_fraction: 0.75 },
++      'custom-tier': { remaining_fraction: 0.5 },
++    },
++  }, {
++    usageCompact: true,
++    usageValue: 'remaining',
++  })) ?? '');
++  assert.equal(customLine, '1d: 75% / custom tier: 50%');
++});
++
++test('compact layout with usageCompact and hidden activity renders at most 2 lines at 110 cols', () => {
++  setLanguage('en');
++  const reset = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
++  const ctx = context({
++    cwd: '/workspace/med_agent',
++    model: { id: 'gemini-pro-orchestrator-neon', display_name: 'Orchestrator (Neon)' },
++    agent_state: 'idle',
++    execution_mode: 'plan',
++    terminal_width: 110,
++    context_window: {
++      context_window_size: 1048576,
++      used_percentage: 18.5,
++      current_usage: { input_tokens: 10000, cache_read_input_tokens: 184000 },
++    },
++    quota: {
++      'gemini-5h': { remaining_fraction: 0.98, reset_time: reset },
++      'gemini-weekly': { remaining_fraction: 0.89, reset_time: reset },
++    },
++  }, {
++    usageCompact: true,
++    usageValue: 'remaining',
++    contextValue: 'both',
++    contextWindowCap: 512000,
++    showPromptCache: true,
++    showCacheHitRate: true,
++    showTools: false,
++    showAgents: false,
++    showTodos: false,
++  });
++  ctx.config.lineLayout = 'compact';
++  ctx.transcript.lastAssistantResponseAt = new Date(Date.now() - 5000);
++  ctx.transcript.sessionTokens = {
++    inputTokens: 400000,
++    outputTokens: 10000,
++    cacheCreationTokens: 0,
++    cacheReadTokens: 5400000,
++  };
++
++  const outputLines = [];
++  const origLog = console.log;
++  console.log = (...args) => outputLines.push(stripAnsi(args.join(' ')));
++  try {
++    render(ctx);
++  } finally {
++    console.log = origLog;
++  }
++
++  assert.ok(outputLines.length >= 1 && outputLines.length <= 2, `expected <= 2 lines, got ${outputLines.length}:\n${outputLines.join('\n')}`);
++  const quotaLine = outputLines.find(line => line.includes('5h:'));
++  assert.ok(quotaLine && quotaLine.includes('7d:'), `5h: and 7d: should stay on the same line:\n${outputLines.join('\n')}`);
++});
+diff --git a/tests/antigravity-status.test.js b/tests/antigravity-status.test.js
+index 5454f88..80fd146 100644
+--- a/tests/antigravity-status.test.js
++++ b/tests/antigravity-status.test.js
+@@ -94,3 +94,27 @@ test('sanitizes terminal control data and bounds native subagent metadata', () =
+   assert.equal(payload.subagents.length, 256);
+   assert.equal(payload.subagents[0].status, 'running');
+ });
++
++test('normalizes cycle_mode, skips disabled quota windows, and preserves compaction_threshold', () => {
++  const payload = normalizeStatusPayload({
++    cycle_mode: 'auto',
++    context_window: {
++      context_window_size: 1048576,
++      compaction_threshold: 512000,
++    },
++    quota: {
++      'gemini-5h': { remaining_fraction: 0.9, disabled: false },
++      'disabled-bucket': { remaining_fraction: 0.5, disabled: true },
++    },
++  });
++
++  assert.ok(payload);
++  assert.equal(payload.execution_mode, 'auto');
++  assert.equal(payload.context_window.compaction_threshold, 512000);
++  assert.deepEqual(getQuotaWindows(payload), [{
++    id: 'gemini-5h',
++    remainingPercent: 90,
++    resetAt: null,
++    resetInSeconds: null,
++  }]);
++});
+diff --git a/tests/antigravity-transcript.test.js b/tests/antigravity-transcript.test.js
+index aab63ec..3830354 100644
+--- a/tests/antigravity-transcript.test.js
++++ b/tests/antigravity-transcript.test.js
+@@ -160,3 +160,111 @@ test('sanitizes terminal controls from legacy transcript fields', async () => {
+     await rm(dir, { recursive: true, force: true });
+   }
+ });
++
++test('accumulates sessionTokens across Antigravity PLANNER_RESPONSE entries', async () => {
++  const dir = await mkdtemp(path.join(tmpdir(), 'agy-hud-tokens-'));
++  const transcriptPath = path.join(dir, 'transcript.jsonl');
++  const lines = [
++    {
++      created_at: '2026-08-27T01:00:00.000Z',
++      source: 'USER_EXPLICIT',
++      type: 'USER_INPUT',
++      step_index: 0,
++    },
++    {
++      created_at: '2026-08-27T01:00:01.000Z',
++      source: 'MODEL',
++      type: 'PLANNER_RESPONSE',
++      status: 'DONE',
++      step_index: 1,
++      input_tokens: 10000,
++      cache_read_tokens: 0,
++      output_tokens: 500,
++    },
++    {
++      created_at: '2026-08-27T01:00:05.000Z',
++      source: 'MODEL',
++      type: 'PLANNER_RESPONSE',
++      status: 'DONE',
++      step_index: 3,
++      input_tokens: 2000,
++      cache_creation_tokens: 1000,
++      cache_read_tokens: 10000,
++      output_tokens: 300,
++    },
++    {
++      created_at: '2026-08-27T01:00:09.000Z',
++      source: 'MODEL',
++      type: 'PLANNER_RESPONSE',
++      status: 'DONE',
++      step_index: 5,
++      input_tokens: 4000,
++      cache_creation_input_tokens: 500,
++      cache_read_input_tokens: 12000,
++      output_tokens: 200,
++    },
++  ];
++  await writeFile(transcriptPath, `${lines.map(line => JSON.stringify(line)).join('\n')}\n`, 'utf8');
++
++  try {
++    const data = await parseTranscript(transcriptPath);
++    assert.deepEqual(data.sessionTokens, {
++      inputTokens: 16000,
++      outputTokens: 1000,
++      cacheCreationTokens: 1500,
++      cacheReadTokens: 22000,
++    });
++  } finally {
++    await rm(dir, { recursive: true, force: true });
++  }
++});
++
++test('deduplicates Antigravity step_index token entries and clamps malformed values', async () => {
++  const dir = await mkdtemp(path.join(tmpdir(), 'agy-hud-tokens-dedup-'));
++  const transcriptPath = path.join(dir, 'transcript.jsonl');
++  const lines = [
++    {
++      created_at: '2026-08-27T01:00:01.000Z',
++      source: 'MODEL',
++      type: 'PLANNER_RESPONSE',
++      status: 'RUNNING',
++      step_index: 1,
++      input_tokens: 100,
++      cache_read_tokens: 50,
++      output_tokens: 10,
++    },
++    {
++      created_at: '2026-08-27T01:00:02.000Z',
++      source: 'MODEL',
++      type: 'PLANNER_RESPONSE',
++      status: 'DONE',
++      step_index: 1,
++      input_tokens: 1200,
++      cache_read_tokens: 800,
++      output_tokens: 250,
++    },
++    {
++      created_at: '2026-08-27T01:00:03.000Z',
++      source: 'MODEL',
++      type: 'PLANNER_RESPONSE',
++      status: 'DONE',
++      step_index: 2,
++      input_tokens: -50,
++      cache_read_tokens: 'bad',
++      output_tokens: 40.9,
++    },
++  ];
++  await writeFile(transcriptPath, `${lines.map(line => JSON.stringify(line)).join('\n')}\n`, 'utf8');
++
++  try {
++    const data = await parseTranscript(transcriptPath);
++    assert.deepEqual(data.sessionTokens, {
++      inputTokens: 1200,
++      outputTokens: 290,
++      cacheCreationTokens: 0,
++      cacheReadTokens: 800,
++    });
++  } finally {
++    await rm(dir, { recursive: true, force: true });
++  }
++});
+diff --git a/tests/config.test.js b/tests/config.test.js
+index 7a11618..9afb42e 100644
+--- a/tests/config.test.js
++++ b/tests/config.test.js
+@@ -865,3 +865,23 @@ test('mergeConfig independently validates barFilled and barEmpty', () => {
+   assert.equal(config.colors.barFilled, '█');
+   assert.equal(config.colors.barEmpty, DEFAULT_CONFIG.colors.barEmpty);
+ });
++
++test('mergeConfig handles showCacheHitRate and contextWindowCap defaults and validation', () => {
++  const defaults = mergeConfig({});
++  assert.equal(defaults.display.showCacheHitRate, false);
++  assert.equal(defaults.display.contextWindowCap, null);
++
++  const valid = mergeConfig({
++    display: {
++      showCacheHitRate: true,
++      contextWindowCap: 512000.8,
++    },
++  });
++  assert.equal(valid.display.showCacheHitRate, true);
++  assert.equal(valid.display.contextWindowCap, 512000);
++
++  for (const invalidCap of [0, -100, Number.NaN, '512k', null]) {
++    const merged = mergeConfig({ display: { contextWindowCap: invalidCap } });
++    assert.equal(merged.display.contextWindowCap, null);
++  }
++});
+diff --git a/tests/index.test.js b/tests/index.test.js
+index e11f51f..90edd9d 100644
+--- a/tests/index.test.js
++++ b/tests/index.test.js
+@@ -337,6 +337,26 @@ test("main skips transcript, artifact, and config-count I/O when the selected su
+   assert.equal(countCalls, 0);
+ });
+ 
++test("main parses transcript when only showCacheHitRate is enabled", async () => {
++  let transcriptCalls = 0;
++  const cacheHitOnlyDisplay = Object.fromEntries(
++    Object.keys(DEFAULT_CONFIG.display).map(key => [key, false]),
++  );
++  cacheHitOnlyDisplay.showCacheHitRate = true;
++
++  await main({
++    readStdin: async () => makeStdin(),
++    loadConfig: async () => makeConfig({ display: cacheHitOnlyDisplay }),
++    parseTranscript: async () => { transcriptCalls += 1; return makeTranscript(); },
++    parseArtifactProgress: async () => [],
++    countConfigs: async () => makeCounts(),
++    getGitStatus: async () => null,
++    render: () => {},
++  });
++
++  assert.equal(transcriptCalls, 1);
++});
++
+ test("main overlays task.md artifact progress onto transcript activity", async () => {
+   let renderedContext;
+   const artifactTodos = [{ content: "Render native quota", status: "in_progress" }];
+diff --git a/tests/prompt-cache.test.js b/tests/prompt-cache.test.js
+index c6d9612..02053cb 100644
+--- a/tests/prompt-cache.test.js
++++ b/tests/prompt-cache.test.js
+@@ -1,6 +1,6 @@
+ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+-import { formatPromptCacheCountdown, renderPromptCacheLine } from '../dist/render/lines/prompt-cache.js';
++import { formatPromptCacheCountdown, getSessionCacheHitRate, renderPromptCacheLine } from '../dist/render/lines/prompt-cache.js';
+ import { setLanguage } from '../dist/i18n/index.js';
+ 
+ function stripAnsi(str) {
+@@ -67,3 +67,118 @@ test('renderPromptCacheLine localizes label and expired state', () => {
+     setLanguage('en');
+   }
+ });
++
++test('renderPromptCacheLine renders hit rate and TTL countdown together in EN and ZH', () => {
++  const ctx = baseContext();
++  const now = Date.UTC(2024, 0, 1, 0, 0, 28);
++  ctx.config.display.showCacheHitRate = true;
++  ctx.transcript.lastAssistantResponseAt = new Date(now - 28_000);
++  ctx.transcript.sessionTokens = {
++    inputTokens: 16176,
++    outputTokens: 500,
++    cacheCreationTokens: 0,
++    cacheReadTokens: 63966,
++  };
++
++  setLanguage('en');
++  assert.equal(
++    stripAnsi(renderPromptCacheLine(ctx, now) ?? ''),
++    'Cache hit 79.8% (64k/80k) · ⏱ 4m 32s',
++  );
++
++  setLanguage('zh');
++  try {
++    assert.equal(
++      stripAnsi(renderPromptCacheLine(ctx, now) ?? ''),
++      '缓存 命中 79.8% (64k/80k) · ⏱ 4m 32s',
++    );
++  } finally {
++    setLanguage('en');
++  }
++});
++
++test('renderPromptCacheLine omits hit rate when sessionTokens is missing or zero', () => {
++  const ctx = baseContext();
++  ctx.config.display.showPromptCache = false;
++  ctx.config.display.showCacheHitRate = true;
++
++  assert.equal(renderPromptCacheLine(ctx), null);
++
++  ctx.stdin = {
++    context_window: {
++      current_usage: {
++        input_tokens: 1000,
++        cache_read_input_tokens: 9000,
++      },
++    },
++  };
++  assert.equal(renderPromptCacheLine(ctx), null);
++
++  ctx.transcript.sessionTokens = {
++    inputTokens: 0,
++    outputTokens: 50,
++    cacheCreationTokens: 0,
++    cacheReadTokens: 0,
++  };
++  assert.equal(renderPromptCacheLine(ctx), null);
++});
++
++test('renderPromptCacheLine renders hit rate alone from cumulative sessionTokens even when current_usage differs', () => {
++  const ctx = baseContext();
++  ctx.config.display.showPromptCache = false;
++  ctx.config.display.showCacheHitRate = true;
++  ctx.transcript.sessionTokens = {
++    inputTokens: 10000,
++    outputTokens: 1000,
++    cacheCreationTokens: 0,
++    cacheReadTokens: 90000,
++  };
++  ctx.stdin = {
++    context_window: {
++      current_usage: {
++        input_tokens: 99000,
++        cache_read_input_tokens: 1000,
++      },
++    },
++  };
++
++  setLanguage('en');
++  assert.equal(
++    stripAnsi(renderPromptCacheLine(ctx) ?? ''),
++    'Cache hit 90% (90k/100k)',
++  );
++});
++
++test('getSessionCacheHitRate computes cumulative ratio including cacheCreationTokens', () => {
++  assert.equal(getSessionCacheHitRate(undefined), null);
++  assert.equal(
++    getSessionCacheHitRate({
++      inputTokens: 0,
++      outputTokens: 100,
++      cacheCreationTokens: 0,
++      cacheReadTokens: 0,
++    }),
++    null,
++  );
++
++  assert.deepEqual(
++    getSessionCacheHitRate({
++      inputTokens: 5000,
++      outputTokens: 200,
++      cacheCreationTokens: 0,
++      cacheReadTokens: 0,
++    }),
++    { percent: 0, cacheReadTokens: 0, totalInputTokens: 5000 },
++  );
++
++  const hit = getSessionCacheHitRate({
++    inputTokens: 20000,
++    outputTokens: 1000,
++    cacheCreationTokens: 20000,
++    cacheReadTokens: 60000,
++  });
++  assert.ok(hit);
++  assert.equal(hit.cacheReadTokens, 60000);
++  assert.equal(hit.totalInputTokens, 100000);
++  assert.equal(hit.percent, 60);
++});

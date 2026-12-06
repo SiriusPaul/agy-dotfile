@@ -1,0 +1,19 @@
+{
+  "configVersion": 2,
+  "lineLayout": "compact",
+  "display": {
+    "showAgentState": true,
+    "showExecutionMode": true,
+    "showUsage": true,
+    "usageCompact": true,
+    "contextValue": "both",
+    "usageValue": "remaining",
+    "showPromptCache": true,
+    "promptCacheTtlSeconds": 300,
+    "showCacheHitRate": true,
+    "contextWindowCap": 512000,
+    "showTools": false,
+    "showAgents": false,
+    "showTodos": false
+  }
+}

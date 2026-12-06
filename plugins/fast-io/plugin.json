@@ -1,0 +1,7 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "fast-io",
+  "displayName": "Fast IO",
+  "version": "1.0.0",
+  "description": "面向 agy CLI 的工具合并与高效读写规则：减少模型回合、并行读文件、批量编辑与合并命令执行。"
+}
