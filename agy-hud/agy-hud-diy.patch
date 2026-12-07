@@ -277,8 +277,21 @@ index 1ca7e19..4a54aed 100644
 -  return `${percent}%`;
 +  return `${formatPercent(percent)}%`;
  }
+diff --git a/src/render/lines/index.ts b/src/render/lines/index.ts
+index 453f20e..4790c9c 100644
+--- a/src/render/lines/index.ts
++++ b/src/render/lines/index.ts
+@@ -2,7 +2,7 @@ export { renderIdentityLine } from './identity.js';
+ export { renderProjectLine, renderGitFilesLine } from './project.js';
+ export { renderAddedDirsLine } from './added-dirs.js';
+ export { renderEnvironmentLine } from './environment.js';
+-export { renderPromptCacheLine, formatPromptCacheCountdown } from './prompt-cache.js';
++export { renderPromptCacheLine, formatPromptCacheCountdown, formatPromptCacheElapsed } from './prompt-cache.js';
+ export { renderUsageLine } from './usage.js';
+ export { renderMemoryLine } from './memory.js';
+ export { renderSessionTokensLine } from './session-tokens.js';
 diff --git a/src/render/lines/prompt-cache.ts b/src/render/lines/prompt-cache.ts
-index 219dc44..775ce8d 100644
+index 219dc44..57cda69 100644
 --- a/src/render/lines/prompt-cache.ts
 +++ b/src/render/lines/prompt-cache.ts
 @@ -1,7 +1,31 @@
@@ -314,7 +327,37 @@ index 219dc44..775ce8d 100644
  function getPromptCacheWarningSeconds(ttlSeconds: number): number {
    return Math.min(ttlSeconds, Math.max(60, Math.floor(ttlSeconds / 5)));
  }
-@@ -39,31 +63,73 @@ export function formatPromptCacheCountdown(remainingMs: number): string {
+@@ -22,6 +46,29 @@ function colorPromptCacheValue(
+   return `${getContextColor(0, ctx.config?.colors)}${value}${RESET}`;
+ }
+ 
++export function formatPromptCacheElapsed(elapsedMs: number): string {
++  const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
++  if (totalSeconds < 60) {
++    return `${totalSeconds}s`;
++  }
++
++  const totalMinutes = Math.floor(totalSeconds / 60);
++  if (totalMinutes < 60) {
++    const seconds = totalSeconds % 60;
++    return `${totalMinutes}m ${seconds}s`;
++  }
++
++  const totalHours = Math.floor(totalMinutes / 60);
++  if (totalHours < 24) {
++    const minutes = totalMinutes % 60;
++    return minutes > 0 ? `${totalHours}h ${minutes}m` : `${totalHours}h`;
++  }
++
++  const days = Math.floor(totalHours / 24);
++  const hours = totalHours % 24;
++  return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
++}
++
+ export function formatPromptCacheCountdown(remainingMs: number): string {
+   if (remainingMs <= 0) {
+     return t('status.expired');
+@@ -39,31 +86,74 @@ export function formatPromptCacheCountdown(remainingMs: number): string {
    return `${minutes}m ${seconds}s`;
  }
  
@@ -351,6 +394,7 @@ index 219dc44..775ce8d 100644
  
 -  const lastAssistantResponseAt = ctx.transcript.lastAssistantResponseAt;
 -  if (!lastAssistantResponseAt || Number.isNaN(lastAssistantResponseAt.getTime())) {
+-    return null;
 +  const parts: string[] = [];
 +
 +  if (display?.showCacheHitRate) {
@@ -361,32 +405,6 @@ index 219dc44..775ce8d 100644
 +      const ratioText = `(${formatCacheTokens(hit.cacheReadTokens)}/${formatCacheTokens(hit.totalInputTokens)})`;
 +      parts.push(`${colorCacheHitRate(hitText, hit.percent, ctx)} ${label(ratioText, ctx.config?.colors)}`);
 +    }
-+  }
-+
-+  if (display?.showPromptCache) {
-+    const lastAssistantResponseAt = ctx.transcript.lastAssistantResponseAt;
-+    if (lastAssistantResponseAt && !Number.isNaN(lastAssistantResponseAt.getTime())) {
-+      const ttlSeconds = (
-+        typeof display.promptCacheTtlSeconds === 'number'
-+        && Number.isFinite(display.promptCacheTtlSeconds)
-+        && display.promptCacheTtlSeconds > 0
-+      )
-+        ? Math.floor(display.promptCacheTtlSeconds)
-+        : 300;
-+
-+      const remainingMs = (lastAssistantResponseAt.getTime() + ttlSeconds * 1000) - now;
-+      const state = remainingMs <= 0
-+        ? 'expired'
-+        : remainingMs <= getPromptCacheWarningSeconds(ttlSeconds) * 1000
-+          ? 'warning'
-+          : 'active';
-+
-+      parts.push(colorPromptCacheValue(`⏱ ${formatPromptCacheCountdown(remainingMs)}`, state, ctx));
-+    }
-+  }
-+
-+  if (parts.length === 0) {
-     return null;
    }
  
 -  const ttlSeconds = (
@@ -396,14 +414,39 @@ index 219dc44..775ce8d 100644
 -  )
 -    ? Math.floor(display.promptCacheTtlSeconds)
 -    : 300;
--
++  if (display?.showPromptCache) {
++    const lastEndedAt = ctx.transcript.lastTurnEndedAt ?? ctx.transcript.lastAssistantResponseAt;
++    if (lastEndedAt && !Number.isNaN(lastEndedAt.getTime())) {
++      const ttlSeconds = (
++        typeof display.promptCacheTtlSeconds === 'number'
++        && Number.isFinite(display.promptCacheTtlSeconds)
++        && display.promptCacheTtlSeconds > 0
++      )
++        ? Math.floor(display.promptCacheTtlSeconds)
++        : 300;
++
++      const elapsedMs = Math.max(0, now - lastEndedAt.getTime());
++      const remainingMs = (ttlSeconds * 1000) - elapsedMs;
++      const state = remainingMs <= 0
++        ? 'expired'
++        : remainingMs <= getPromptCacheWarningSeconds(ttlSeconds) * 1000
++          ? 'warning'
++          : 'active';
+ 
 -  const remainingMs = (lastAssistantResponseAt.getTime() + ttlSeconds * 1000) - now;
 -  const state = remainingMs <= 0
 -    ? 'expired'
 -    : remainingMs <= getPromptCacheWarningSeconds(ttlSeconds) * 1000
 -      ? 'warning'
 -      : 'active';
--
++      parts.push(colorPromptCacheValue(`⏱ ${formatPromptCacheElapsed(elapsedMs)}`, state, ctx));
++    }
++  }
++
++  if (parts.length === 0) {
++    return null;
++  }
+ 
 -  return `${label(t('label.promptCache'), ctx.config?.colors)} ${colorPromptCacheValue(`⏱ ${formatPromptCacheCountdown(remainingMs)}`, state, ctx)}`;
 +  return `${label(t('label.promptCache'), ctx.config?.colors)} ${parts.join(' · ')}`;
  }
@@ -688,7 +731,7 @@ index 52f51ed..c1a688b 100644
  const ENTERPRISE_ALIAS_LABELS: Record<string, string> = {
    opusplan: 'Claude Opus',
 diff --git a/src/transcript.ts b/src/transcript.ts
-index d26ab2a..c8db157 100644
+index d26ab2a..c40bc9a 100644
 --- a/src/transcript.ts
 +++ b/src/transcript.ts
 @@ -14,6 +14,12 @@ interface TranscriptLine {
@@ -704,63 +747,651 @@ index d26ab2a..c8db157 100644
    tool_calls?: AntigravityToolCall[];
    subtype?: string;
    operation?: string;
-@@ -87,7 +93,7 @@ interface TranscriptCacheFile {
+@@ -75,21 +81,43 @@ interface SerializedTranscriptData {
+   sessionStart?: string;
+   sessionName?: string;
+   lastAssistantResponseAt?: string;
++  lastTurnEndedAt?: string;
+   sessionTokens?: SessionTokenUsage;
+   lastCompactBoundaryAt?: string;
+   lastCompactPostTokens?: number;
+ }
+ 
++interface PrefixTokenCheckpoint {
++  endOffset: number;
++  prefixHash: string;
++  sessionTokens: SessionTokenUsage;
++  antigravityStepUsage: Array<[number, SessionTokenUsage]>;
++  lastUsageKey?: string;
++}
++
++interface TokenAccumulationState {
++  sessionTokens: SessionTokenUsage;
++  antigravityStepUsage: Map<number, SessionTokenUsage>;
++  lastUsageKey?: string;
++}
++
+ interface TranscriptCacheFile {
+   version?: number;
+   transcriptPath: string;
+   transcriptState: TranscriptFileState;
    data: SerializedTranscriptData;
++  prefixTokenCheckpoint?: PrefixTokenCheckpoint;
  }
  
 -const TRANSCRIPT_CACHE_VERSION = 7;
-+const TRANSCRIPT_CACHE_VERSION = 8;
++const TRANSCRIPT_CACHE_VERSION = 10;
  const MAX_TRANSCRIPT_READ_BYTES = 2 * 1024 * 1024;
  const MAX_TRANSCRIPT_PREFIX_BYTES = 64 * 1024;
++const PREFIX_SCAN_CHUNK_BYTES = 128 * 1024;
++const PREFIX_HASH_SAMPLE_BYTES = 4096;
++const MAX_PREFIX_LINE_BYTES = 32 * 1024 * 1024;
++const MAX_CACHED_STEP_USAGE_ENTRIES = 2000;
++const MAX_TURN_END_MTIME_DRIFT_MS = 30 * 60 * 1000;
++const TOKEN_NEEDLE = Buffer.from('_tokens', 'utf8');
  
-@@ -301,6 +307,7 @@ export async function parseTranscript(transcriptPath: string): Promise<Transcrip
-     cacheCreationTokens: 0,
-     cacheReadTokens: 0,
+ let createReadStreamImpl: typeof fs.createReadStream = fs.createReadStream;
+ 
+@@ -186,6 +214,7 @@ function serializeTranscriptData(data: TranscriptData): SerializedTranscriptData
+     sessionStart: data.sessionStart?.toISOString(),
+     sessionName: data.sessionName,
+     lastAssistantResponseAt: data.lastAssistantResponseAt?.toISOString(),
++    lastTurnEndedAt: data.lastTurnEndedAt?.toISOString(),
+     sessionTokens: data.sessionTokens,
+     lastCompactBoundaryAt: data.lastCompactBoundaryAt?.toISOString(),
+     lastCompactPostTokens: data.lastCompactPostTokens,
+@@ -210,13 +239,63 @@ function deserializeTranscriptData(data: SerializedTranscriptData): TranscriptDa
+     sessionStart: data.sessionStart ? new Date(data.sessionStart) : undefined,
+     sessionName: data.sessionName,
+     lastAssistantResponseAt: data.lastAssistantResponseAt ? new Date(data.lastAssistantResponseAt) : undefined,
++    lastTurnEndedAt: data.lastTurnEndedAt ? new Date(data.lastTurnEndedAt) : undefined,
+     sessionTokens: normalizeSessionTokens(data.sessionTokens),
+     lastCompactBoundaryAt: data.lastCompactBoundaryAt ? new Date(data.lastCompactBoundaryAt) : undefined,
+     lastCompactPostTokens: typeof data.lastCompactPostTokens === 'number' ? data.lastCompactPostTokens : undefined,
    };
-+  const antigravityStepUsage = new Map<number, SessionTokenUsage>();
-   let lastUsageKey: string | undefined;
+ }
+ 
+-function readTranscriptCache(transcriptPath: string, state: TranscriptFileState): TranscriptData | null {
++function normalizePrefixTokenCheckpoint(raw: unknown): PrefixTokenCheckpoint | undefined {
++  if (!raw || typeof raw !== 'object') {
++    return undefined;
++  }
++
++  const candidate = raw as Record<string, unknown>;
++  if (
++    typeof candidate.endOffset !== 'number'
++    || !Number.isInteger(candidate.endOffset)
++    || candidate.endOffset <= 0
++    || typeof candidate.prefixHash !== 'string'
++    || candidate.prefixHash.length === 0
++  ) {
++    return undefined;
++  }
++
++  const sessionTokens = normalizeSessionTokens(candidate.sessionTokens);
++  if (!sessionTokens || !Array.isArray(candidate.antigravityStepUsage)) {
++    return undefined;
++  }
++
++  const antigravityStepUsage: Array<[number, SessionTokenUsage]> = [];
++  for (const item of candidate.antigravityStepUsage) {
++    if (!Array.isArray(item) || item.length !== 2) {
++      return undefined;
++    }
++    const [stepIndex, rawUsage] = item;
++    if (typeof stepIndex !== 'number' || !Number.isFinite(stepIndex)) {
++      return undefined;
++    }
++    const usage = normalizeSessionTokens(rawUsage);
++    if (!usage) {
++      return undefined;
++    }
++    antigravityStepUsage.push([stepIndex, usage]);
++  }
++
++  return {
++    endOffset: candidate.endOffset,
++    prefixHash: candidate.prefixHash,
++    sessionTokens,
++    antigravityStepUsage,
++    lastUsageKey: typeof candidate.lastUsageKey === 'string' ? candidate.lastUsageKey : undefined,
++  };
++}
++
++function readTranscriptCacheEntry(
++  transcriptPath: string,
++  state: TranscriptFileState,
++): { hit: TranscriptData | null; prefixCheckpoint?: PrefixTokenCheckpoint } {
+   try {
+     const cachePath = getTranscriptCachePath(transcriptPath, os.homedir());
+     const raw = fs.readFileSync(cachePath, 'utf8');
+@@ -226,19 +305,32 @@ function readTranscriptCache(transcriptPath: string, state: TranscriptFileState)
+       || !parsed.data
+       || !parsed.transcriptPath
+       || parsed.transcriptPath !== path.resolve(transcriptPath)
+-      || parsed.transcriptState?.mtimeMs !== state.mtimeMs
+-      || parsed.transcriptState?.size !== state.size
+     ) {
+-      return null;
++      return { hit: null };
++    }
++
++    if (
++      parsed.transcriptState?.mtimeMs === state.mtimeMs
++      && parsed.transcriptState?.size === state.size
++    ) {
++      return { hit: deserializeTranscriptData(parsed.data) };
+     }
+ 
+-    return deserializeTranscriptData(parsed.data);
++    return {
++      hit: null,
++      prefixCheckpoint: normalizePrefixTokenCheckpoint(parsed.prefixTokenCheckpoint),
++    };
+   } catch {
+-    return null;
++    return { hit: null };
+   }
+ }
+ 
+-function writeTranscriptCache(transcriptPath: string, state: TranscriptFileState, data: TranscriptData): void {
++function writeTranscriptCache(
++  transcriptPath: string,
++  state: TranscriptFileState,
++  data: TranscriptData,
++  prefixTokenCheckpoint?: PrefixTokenCheckpoint,
++): void {
+   try {
+     const cachePath = getTranscriptCachePath(transcriptPath, os.homedir());
+     fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+@@ -247,6 +339,7 @@ function writeTranscriptCache(transcriptPath: string, state: TranscriptFileState
+       transcriptPath: path.resolve(transcriptPath),
+       transcriptState: state,
+       data: serializeTranscriptData(data),
++      ...(prefixTokenCheckpoint ? { prefixTokenCheckpoint } : {}),
+     };
+     fs.writeFileSync(cachePath, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
+   } catch {
+@@ -254,6 +347,342 @@ function writeTranscriptCache(transcriptPath: string, state: TranscriptFileState
+   }
+ }
+ 
++function createEmptyTokenAccumulationState(): TokenAccumulationState {
++  return {
++    sessionTokens: {
++      inputTokens: 0,
++      outputTokens: 0,
++      cacheCreationTokens: 0,
++      cacheReadTokens: 0,
++    },
++    antigravityStepUsage: new Map<number, SessionTokenUsage>(),
++    lastUsageKey: undefined,
++  };
++}
++
++function accumulateUsageFromEntry(
++  entry: TranscriptLine,
++  state: TokenAccumulationState,
++): void {
++  if (isAntigravityEntry(entry)) {
++    const agyUsage = extractAntigravityUsage(entry);
++    if (agyUsage) {
++      if (typeof entry.step_index === 'number' && Number.isFinite(entry.step_index)) {
++        state.antigravityStepUsage.set(entry.step_index, agyUsage);
++        state.lastUsageKey = undefined;
++      } else {
++        const key = `agy|${agyUsage.inputTokens}|${agyUsage.outputTokens}|${agyUsage.cacheCreationTokens}|${agyUsage.cacheReadTokens}`;
++        if (key !== state.lastUsageKey) {
++          state.sessionTokens.inputTokens += agyUsage.inputTokens;
++          state.sessionTokens.outputTokens += agyUsage.outputTokens;
++          state.sessionTokens.cacheCreationTokens += agyUsage.cacheCreationTokens;
++          state.sessionTokens.cacheReadTokens += agyUsage.cacheReadTokens;
++        }
++        state.lastUsageKey = key;
++      }
++    } else {
++      state.lastUsageKey = undefined;
++    }
++    return;
++  }
++
++  // Accumulate token usage from assistant messages.
++  // Claude Code can write the same API response to the transcript 2-3 times
++  // consecutively (dual-logging). Skip consecutive duplicates to avoid inflating counts.
++  if (entry.type === 'assistant' && entry.message?.usage) {
++    const usage = entry.message.usage;
++    const key = `${usage.input_tokens}|${usage.output_tokens}|${usage.cache_creation_input_tokens}|${usage.cache_read_input_tokens}`;
++    if (key !== state.lastUsageKey) {
++      state.sessionTokens.inputTokens += normalizeTokenCount(usage.input_tokens);
++      state.sessionTokens.outputTokens += normalizeTokenCount(usage.output_tokens);
++      state.sessionTokens.cacheCreationTokens += normalizeTokenCount(usage.cache_creation_input_tokens);
++      state.sessionTokens.cacheReadTokens += normalizeTokenCount(usage.cache_read_input_tokens);
++    }
++    state.lastUsageKey = key;
++    return;
++  }
++
++  state.lastUsageKey = undefined;
++}
++
++function readExactBytes(fd: number, target: Buffer, length: number, position: number): boolean {
++  let totalRead = 0;
++  while (totalRead < length) {
++    const bytesRead = fs.readSync(fd, target, totalRead, length - totalRead, position + totalRead);
++    if (bytesRead <= 0) {
++      return false;
++    }
++    totalRead += bytesRead;
++  }
++  return true;
++}
++
++function findAlignedTailStart(fd: number, rawStart: number, fileSize: number): number | null {
++  if (rawStart <= 0 || rawStart >= fileSize) {
++    return null;
++  }
++
++  const buf = Buffer.allocUnsafe(64 * 1024);
++  const firstPos = rawStart - 1;
++  const firstRead = fs.readSync(fd, buf, 0, Math.min(buf.length, fileSize - firstPos), firstPos);
++  if (firstRead <= 0) {
++    return null;
++  }
++
++  if (buf[0] === 0x0a) {
++    return rawStart;
++  }
++
++  const firstNewline = buf.subarray(1, firstRead).indexOf(0x0a);
++  if (firstNewline !== -1) {
++    return rawStart + firstNewline + 1;
++  }
++
++  let pos = firstPos + firstRead;
++  while (pos < fileSize) {
++    const bytesRead = fs.readSync(fd, buf, 0, Math.min(buf.length, fileSize - pos), pos);
++    if (bytesRead <= 0) {
++      return null;
++    }
++    const nlIndex = buf.subarray(0, bytesRead).indexOf(0x0a);
++    if (nlIndex !== -1) {
++      return pos + nlIndex + 1;
++    }
++    pos += bytesRead;
++  }
++
++  return fileSize;
++}
++
++function computePrefixHash(fd: number, endOffset: number): string | null {
++  if (endOffset <= 0) {
++    return null;
++  }
++
++  const hash = createHash('sha256');
++  hash.update(`${endOffset}:`);
++
++  const headLen = Math.min(PREFIX_HASH_SAMPLE_BYTES, endOffset);
++  const headBuf = Buffer.allocUnsafe(headLen);
++  if (!readExactBytes(fd, headBuf, headLen, 0)) {
++    return null;
++  }
++  hash.update(headBuf);
++
++  if (endOffset > PREFIX_HASH_SAMPLE_BYTES) {
++    const tailBuf = Buffer.allocUnsafe(PREFIX_HASH_SAMPLE_BYTES);
++    if (!readExactBytes(fd, tailBuf, PREFIX_HASH_SAMPLE_BYTES, endOffset - PREFIX_HASH_SAMPLE_BYTES)) {
++      return null;
++    }
++    hash.update(tailBuf);
++  }
++
++  return hash.digest('hex');
++}
++
++function processRawPrefixLine(lineBuf: Buffer, state: TokenAccumulationState): void {
++  if (lineBuf.length === 0 || lineBuf.indexOf(TOKEN_NEEDLE) === -1) {
++    state.lastUsageKey = undefined;
++    return;
++  }
++
++  const text = lineBuf.toString('utf8');
++  if (!text.trim()) {
++    state.lastUsageKey = undefined;
++    return;
++  }
++
++  try {
++    const entry = JSON.parse(text) as TranscriptLine;
++    accumulateUsageFromEntry(entry, state);
++  } catch {
++    state.lastUsageKey = undefined;
++  }
++}
++
++function scanTranscriptPrefixTokens(
++  fd: number,
++  startOffset: number,
++  endOffset: number,
++  state: TokenAccumulationState,
++): boolean {
++  const buf = Buffer.allocUnsafe(PREFIX_SCAN_CHUNK_BYTES);
++  let pos = startOffset;
++  let pendingChunks: Buffer[] = [];
++  let pendingBytes = 0;
++  let oversizedLine = false;
++
++  const flushPendingLine = (): void => {
++    if (oversizedLine) {
++      pendingChunks = [];
++      pendingBytes = 0;
++      oversizedLine = false;
++      state.lastUsageKey = undefined;
++      return;
++    }
++
++    if (pendingChunks.length === 0) {
++      state.lastUsageKey = undefined;
++      return;
++    }
++
++    let combined = pendingChunks.length === 1
++      ? pendingChunks[0]
++      : Buffer.concat(pendingChunks, pendingBytes);
++    pendingChunks = [];
++    pendingBytes = 0;
++
++    if (combined.length > 0 && combined[combined.length - 1] === 0x0d) {
++      combined = combined.subarray(0, combined.length - 1);
++    }
++    processRawPrefixLine(combined, state);
++  };
++
++  while (pos < endOffset) {
++    const toRead = Math.min(buf.length, endOffset - pos);
++    const bytesRead = fs.readSync(fd, buf, 0, toRead, pos);
++    if (bytesRead <= 0) {
++      return false;
++    }
++    pos += bytesRead;
++
++    const chunk = buf.subarray(0, bytesRead);
++    let lineStart = 0;
++
++    while (lineStart < chunk.length) {
++      const nlIndex = chunk.indexOf(0x0a, lineStart);
++      if (nlIndex === -1) {
++        const tail = chunk.subarray(lineStart);
++        if (!oversizedLine) {
++          if (pendingBytes + tail.length > MAX_PREFIX_LINE_BYTES) {
++            oversizedLine = true;
++            pendingChunks = [];
++            pendingBytes = 0;
++          } else if (tail.length > 0) {
++            pendingChunks.push(Buffer.from(tail));
++            pendingBytes += tail.length;
++          }
++        }
++        break;
++      }
++
++      if (pendingChunks.length === 0 && !oversizedLine) {
++        let lineBuf = chunk.subarray(lineStart, nlIndex);
++        if (lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d) {
++          lineBuf = lineBuf.subarray(0, lineBuf.length - 1);
++        }
++        processRawPrefixLine(lineBuf, state);
++      } else {
++        const part = chunk.subarray(lineStart, nlIndex);
++        if (!oversizedLine) {
++          if (pendingBytes + part.length > MAX_PREFIX_LINE_BYTES) {
++            oversizedLine = true;
++            pendingChunks = [];
++            pendingBytes = 0;
++          } else if (part.length > 0) {
++            pendingChunks.push(Buffer.from(part));
++            pendingBytes += part.length;
++          }
++        }
++        flushPendingLine();
++      }
++
++      lineStart = nlIndex + 1;
++    }
++  }
++
++  if (oversizedLine || pendingChunks.length > 0) {
++    flushPendingLine();
++  }
++
++  return true;
++}
++
++function compactStepUsageForCheckpoint(state: TokenAccumulationState): void {
++  if (state.antigravityStepUsage.size <= MAX_CACHED_STEP_USAGE_ENTRIES) {
++    return;
++  }
++
++  let excess = state.antigravityStepUsage.size - MAX_CACHED_STEP_USAGE_ENTRIES;
++  for (const [stepIndex, stepUsage] of state.antigravityStepUsage) {
++    if (excess <= 0) {
++      break;
++    }
++    state.sessionTokens.inputTokens += stepUsage.inputTokens;
++    state.sessionTokens.outputTokens += stepUsage.outputTokens;
++    state.sessionTokens.cacheCreationTokens += stepUsage.cacheCreationTokens;
++    state.sessionTokens.cacheReadTokens += stepUsage.cacheReadTokens;
++    state.antigravityStepUsage.delete(stepIndex);
++    excess -= 1;
++  }
++}
++
++function loadOrScanPrefixTokens(
++  transcriptPath: string,
++  rawStart: number,
++  fileSize: number,
++  cachedCheckpoint?: PrefixTokenCheckpoint,
++): { tailStart: number; state: TokenAccumulationState; checkpoint: PrefixTokenCheckpoint } | null {
++  let fd: number | undefined;
++  try {
++    fd = fs.openSync(transcriptPath, 'r');
++    const tailStart = findAlignedTailStart(fd, rawStart, fileSize);
++    if (tailStart === null) {
++      return null;
++    }
++
++    let scanStart = 0;
++    const state = createEmptyTokenAccumulationState();
++
++    if (cachedCheckpoint && cachedCheckpoint.endOffset <= tailStart) {
++      const existingHash = computePrefixHash(fd, cachedCheckpoint.endOffset);
++      if (existingHash && existingHash === cachedCheckpoint.prefixHash) {
++        scanStart = cachedCheckpoint.endOffset;
++        state.sessionTokens = { ...cachedCheckpoint.sessionTokens };
++        state.antigravityStepUsage = new Map(
++          cachedCheckpoint.antigravityStepUsage.map(([stepIndex, usage]) => [stepIndex, { ...usage }]),
++        );
++        state.lastUsageKey = cachedCheckpoint.lastUsageKey;
++      }
++    }
++
++    if (scanStart < tailStart) {
++      if (!scanTranscriptPrefixTokens(fd, scanStart, tailStart, state)) {
++        return null;
++      }
++    }
++
++    compactStepUsageForCheckpoint(state);
++    const prefixHash = computePrefixHash(fd, tailStart);
++    if (!prefixHash) {
++      return null;
++    }
++
++    const checkpoint: PrefixTokenCheckpoint = {
++      endOffset: tailStart,
++      prefixHash,
++      sessionTokens: { ...state.sessionTokens },
++      antigravityStepUsage: Array.from(
++        state.antigravityStepUsage.entries(),
++        ([stepIndex, usage]) => [stepIndex, { ...usage }],
++      ),
++      lastUsageKey: state.lastUsageKey,
++    };
++
++    return { tailStart, state, checkpoint };
++  } catch {
++    return null;
++  } finally {
++    if (fd !== undefined) {
++      try {
++        fs.closeSync(fd);
++      } catch {
++        // Ignore close errors.
++      }
++    }
++  }
++}
++
+ export async function parseTranscript(transcriptPath: string): Promise<TranscriptData> {
+   const result: TranscriptData = {
+     tools: [],
+@@ -277,9 +706,9 @@ export async function parseTranscript(transcriptPath: string): Promise<Transcrip
+     return result;
+   }
+ 
+-  const cached = readTranscriptCache(canonicalTranscriptPath, transcriptState);
+-  if (cached) {
+-    return cached;
++  const cacheEntry = readTranscriptCacheEntry(canonicalTranscriptPath, transcriptState);
++  if (cacheEntry.hit) {
++    return cacheEntry.hit;
+   }
+ 
+   const toolMap = new Map<string, ToolEntry>();
+@@ -295,18 +724,28 @@ export async function parseTranscript(transcriptPath: string): Promise<Transcrip
+   let customTitle: string | undefined;
+   let lastCompactBoundaryAt: Date | undefined;
+   let lastCompactPostTokens: number | undefined;
+-  const sessionTokens: SessionTokenUsage = {
+-    inputTokens: 0,
+-    outputTokens: 0,
+-    cacheCreationTokens: 0,
+-    cacheReadTokens: 0,
+-  };
+-  let lastUsageKey: string | undefined;
++  let tokenState = createEmptyTokenAccumulationState();
++  let lastEntryIsModel = false;
  
    let parsedCleanly = false;
-@@ -335,6 +342,24 @@ export async function parseTranscript(transcriptPath: string): Promise<Transcrip
+-  const start = Math.max(0, transcriptState.size - MAX_TRANSCRIPT_READ_BYTES);
+-  if (start > 0) {
++  const rawStart = Math.max(0, transcriptState.size - MAX_TRANSCRIPT_READ_BYTES);
++  let start = rawStart;
++  let prefixTokensComplete = rawStart === 0;
++  let nextPrefixCheckpoint: PrefixTokenCheckpoint | undefined;
++  if (rawStart > 0) {
+     result.sessionStart = readTranscriptStart(canonicalTranscriptPath);
++    const prefixResult = loadOrScanPrefixTokens(
++      canonicalTranscriptPath,
++      rawStart,
++      transcriptState.size,
++      cacheEntry.prefixCheckpoint,
++    );
++    if (prefixResult) {
++      start = prefixResult.tailStart;
++      tokenState = prefixResult.state;
++      nextPrefixCheckpoint = prefixResult.checkpoint;
++      prefixTokensComplete = true;
++    }
+   }
+ 
+   try {
+@@ -318,7 +757,7 @@ export async function parseTranscript(transcriptPath: string): Promise<Transcrip
+ 
+     for await (const line of rl) {
+       if (!line.trim()) {
+-        lastUsageKey = undefined;
++        tokenState.lastUsageKey = undefined;
+         continue;
+       }
+ 
+@@ -335,6 +774,8 @@ export async function parseTranscript(transcriptPath: string): Promise<Transcrip
              mcpServers,
              result,
            );
-+          const agyUsage = extractAntigravityUsage(entry);
-+          if (agyUsage) {
-+            if (typeof entry.step_index === 'number' && Number.isFinite(entry.step_index)) {
-+              antigravityStepUsage.set(entry.step_index, agyUsage);
-+              lastUsageKey = undefined;
-+            } else {
-+              const key = `agy|${agyUsage.inputTokens}|${agyUsage.outputTokens}|${agyUsage.cacheCreationTokens}|${agyUsage.cacheReadTokens}`;
-+              if (key !== lastUsageKey) {
-+                sessionTokens.inputTokens += agyUsage.inputTokens;
-+                sessionTokens.outputTokens += agyUsage.outputTokens;
-+                sessionTokens.cacheCreationTokens += agyUsage.cacheCreationTokens;
-+                sessionTokens.cacheReadTokens += agyUsage.cacheReadTokens;
-+              }
-+              lastUsageKey = key;
-+            }
-+          } else {
-+            lastUsageKey = undefined;
-+          }
++          lastEntryIsModel = entry.source === 'MODEL' && parseTimestamp(entry.created_at) !== null;
++          accumulateUsageFromEntry(entry, tokenState);
            continue;
          }
          if (entry.type === 'custom-title' && typeof entry.customTitle === 'string') {
-@@ -419,6 +444,13 @@ export async function parseTranscript(transcriptPath: string): Promise<Transcrip
+@@ -342,22 +783,7 @@ export async function parseTranscript(transcriptPath: string): Promise<Transcrip
+         } else if (typeof entry.slug === 'string') {
+           latestSlug = sanitizeTranscriptText(entry.slug).trim().slice(0, 500) || undefined;
+         }
+-        // Accumulate token usage from assistant messages.
+-        // Claude Code can write the same API response to the transcript 2-3 times
+-        // consecutively (dual-logging). Skip consecutive duplicates to avoid inflating counts.
+-        if (entry.type === 'assistant' && entry.message?.usage) {
+-          const usage = entry.message.usage;
+-          const key = `${usage.input_tokens}|${usage.output_tokens}|${usage.cache_creation_input_tokens}|${usage.cache_read_input_tokens}`;
+-          if (key !== lastUsageKey) {
+-            sessionTokens.inputTokens += normalizeTokenCount(usage.input_tokens);
+-            sessionTokens.outputTokens += normalizeTokenCount(usage.output_tokens);
+-            sessionTokens.cacheCreationTokens += normalizeTokenCount(usage.cache_creation_input_tokens);
+-            sessionTokens.cacheReadTokens += normalizeTokenCount(usage.cache_read_input_tokens);
+-          }
+-          lastUsageKey = key;
+-        } else {
+-          lastUsageKey = undefined;
+-        }
++        accumulateUsageFromEntry(entry, tokenState);
+         // Track Claude Code's compact_boundary marker. Both manual (/compact)
+         // and auto compaction emit this system entry with compactMetadata; we
+         // take the most recent one's timestamp so callers can distinguish a
+@@ -388,8 +814,10 @@ export async function parseTranscript(transcriptPath: string): Promise<Transcrip
+           }
+         }
+         processEntry(entry, toolMap, agentMap, taskIdToIndex, latestTodos, result);
++        lastEntryIsModel = entry.type === 'assistant'
++          && parseTimestamp(entry.timestamp) !== null;
+       } catch {
+-        lastUsageKey = undefined;
++        tokenState.lastUsageKey = undefined;
+         // Skip malformed lines
+       }
+     }
+@@ -419,19 +847,53 @@ export async function parseTranscript(transcriptPath: string): Promise<Transcrip
    result.todos = latestTodos;
    result.skills = Array.from(skills).slice(-20);
    result.mcpServers = Array.from(mcpServers).slice(-20);
-+  for (const stepUsage of antigravityStepUsage.values()) {
-+    sessionTokens.inputTokens += stepUsage.inputTokens;
-+    sessionTokens.outputTokens += stepUsage.outputTokens;
-+    sessionTokens.cacheCreationTokens += stepUsage.cacheCreationTokens;
-+    sessionTokens.cacheReadTokens += stepUsage.cacheReadTokens;
++  for (const stepUsage of tokenState.antigravityStepUsage.values()) {
++    tokenState.sessionTokens.inputTokens += stepUsage.inputTokens;
++    tokenState.sessionTokens.outputTokens += stepUsage.outputTokens;
++    tokenState.sessionTokens.cacheCreationTokens += stepUsage.cacheCreationTokens;
++    tokenState.sessionTokens.cacheReadTokens += stepUsage.cacheReadTokens;
 +  }
 +
    result.sessionName = customTitle ?? latestSlug;
-   // A tail-only parse cannot produce a truthful cumulative token total.
-   // Hide it instead of presenting a plausible but under-counted value.
-@@ -432,6 +464,26 @@ export async function parseTranscript(transcriptPath: string): Promise<Transcrip
+-  // A tail-only parse cannot produce a truthful cumulative token total.
+-  // Hide it instead of presenting a plausible but under-counted value.
+-  result.sessionTokens = start === 0 ? sessionTokens : undefined;
++  if (result.lastAssistantResponseAt) {
++    result.lastTurnEndedAt = result.lastAssistantResponseAt;
++    if (lastEntryIsModel) {
++      const driftMs = transcriptState.mtimeMs - result.lastAssistantResponseAt.getTime();
++      if (driftMs >= 0 && driftMs <= MAX_TURN_END_MTIME_DRIFT_MS) {
++        result.lastTurnEndedAt = new Date(transcriptState.mtimeMs);
++      }
++    }
++  }
++  result.sessionTokens = prefixTokensComplete ? tokenState.sessionTokens : undefined;
+   result.lastCompactBoundaryAt = lastCompactBoundaryAt;
+   result.lastCompactPostTokens = lastCompactPostTokens;
+   if (parsedCleanly) {
+-    writeTranscriptCache(canonicalTranscriptPath, transcriptState, result);
++    writeTranscriptCache(canonicalTranscriptPath, transcriptState, result, nextPrefixCheckpoint);
+   }
+ 
    return result;
  }
  
@@ -788,7 +1419,7 @@ index d26ab2a..c8db157 100644
    return typeof entry.created_at === 'string'
      || typeof entry.step_index === 'number'
 diff --git a/src/types.ts b/src/types.ts
-index ff1a26b..64d3143 100644
+index ff1a26b..29fd4bf 100644
 --- a/src/types.ts
 +++ b/src/types.ts
 @@ -28,6 +28,7 @@ export interface StdinData {
@@ -807,6 +1438,14 @@ index ff1a26b..64d3143 100644
    }> | null;
    agent_state?: string;
    vcs?: {
+@@ -171,6 +173,7 @@ export interface TranscriptData {
+   sessionStart?: Date;
+   sessionName?: string;
+   lastAssistantResponseAt?: Date;
++  lastTurnEndedAt?: Date;
+   sessionTokens?: SessionTokenUsage;
+   lastCompactBoundaryAt?: Date;
+   lastCompactPostTokens?: number;
 diff --git a/tests/antigravity-paths.test.js b/tests/antigravity-paths.test.js
 index 9662dbf..0e3f35d 100644
 --- a/tests/antigravity-paths.test.js
@@ -1087,10 +1726,33 @@ index 5454f88..80fd146 100644
 +  }]);
 +});
 diff --git a/tests/antigravity-transcript.test.js b/tests/antigravity-transcript.test.js
-index aab63ec..3830354 100644
+index aab63ec..880dc42 100644
 --- a/tests/antigravity-transcript.test.js
 +++ b/tests/antigravity-transcript.test.js
-@@ -160,3 +160,111 @@ test('sanitizes terminal controls from legacy transcript fields', async () => {
+@@ -1,6 +1,7 @@
+ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+-import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
++import { appendFile, copyFile, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
++import { createHash } from 'node:crypto';
+ import { createReadStream } from 'node:fs';
+ import { tmpdir } from 'node:os';
+ import path from 'node:path';
+@@ -102,7 +103,12 @@ test('bounds transcript parsing to the recent tail while preserving live activit
+     assert.equal(data.tools.at(-1)?.name, 'run_command');
+     assert.equal(data.tools.at(-1)?.target, 'npm test');
+     assert.equal(data.sessionStart?.toISOString(), '2026-08-27T00:00:00.000Z');
+-    assert.equal(data.sessionTokens, undefined, 'tail-only parses must not show partial cumulative tokens');
++    assert.deepEqual(data.sessionTokens, {
++      inputTokens: 0,
++      outputTokens: 0,
++      cacheCreationTokens: 0,
++      cacheReadTokens: 0,
++    });
+   } finally {
+     _setCreateReadStreamForTests(null);
+     await rm(dir, { recursive: true, force: true });
+@@ -160,3 +166,429 @@ test('sanitizes terminal controls from legacy transcript fields', async () => {
      await rm(dir, { recursive: true, force: true });
    }
  });
@@ -1202,6 +1864,324 @@ index aab63ec..3830354 100644
 +    await rm(dir, { recursive: true, force: true });
 +  }
 +});
++
++test('accumulates exact sessionTokens across >2 MiB Antigravity transcripts including boundary-straddling entries', async () => {
++  const dir = await mkdtemp(path.join(tmpdir(), 'agy-hud-large-agy-tokens-'));
++  const configDir = path.join(dir, '.agy-config');
++  const transcriptPath = path.join(dir, 'transcript.jsonl');
++  const origAgyConfig = process.env.ANTIGRAVITY_CONFIG_DIR;
++  process.env.ANTIGRAVITY_CONFIG_DIR = configDir;
++
++  const prefixStep = JSON.stringify({
++    created_at: '2026-08-27T00:01:00.000Z',
++    source: 'MODEL',
++    type: 'PLANNER_RESPONSE',
++    status: 'DONE',
++    step_index: 1,
++    input_tokens: 1000,
++    cache_creation_tokens: 200,
++    cache_read_tokens: 9000,
++    output_tokens: 150,
++    thinking: 'p'.repeat(2048),
++  });
++  // Large filler entries to push the file past 2 MiB while landing a real usage line across the 2 MiB tail offset.
++  const fillerEntry = (idx) => JSON.stringify({
++    created_at: '2026-08-27T00:05:00.000Z',
++    source: 'TOOL',
++    type: 'GENERIC',
++    step_index: idx,
++    content: 'f'.repeat(8192),
++  });
++  const boundaryStep = JSON.stringify({
++    created_at: '2026-08-27T00:10:00.000Z',
++    source: 'MODEL',
++    type: 'PLANNER_RESPONSE',
++    status: 'DONE',
++    step_index: 50,
++    input_tokens: 500,
++    cache_read_tokens: 4500,
++    output_tokens: 100,
++    thinking: 'b'.repeat(16384),
++  });
++  const tailStep = JSON.stringify({
++    created_at: '2026-08-27T01:00:00.000Z',
++    source: 'MODEL',
++    type: 'PLANNER_RESPONSE',
++    status: 'DONE',
++    step_index: 300,
++    input_tokens: 300,
++    cache_read_tokens: 12000,
++    output_tokens: 80,
++    tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test' } }],
++  });
++
++  const beforeTail = [];
++  for (let i = 2; i < 40; i += 1) {
++    beforeTail.push(fillerEntry(i));
++  }
++  const tailFillers = [];
++  for (let i = 51; i < 299; i += 1) {
++    tailFillers.push(fillerEntry(i));
++  }
++
++  // Construct file so total > 2 MiB and `size - 2 MiB` falls inside boundaryStep.
++  const preBytes = Buffer.byteLength([prefixStep, ...beforeTail].join('\n') + '\n');
++  const postBoundaryBytes = Buffer.byteLength([...tailFillers, tailStep].join('\n') + '\n');
++  assert.ok(postBoundaryBytes < 2 * 1024 * 1024, 'tail after boundaryStep must be < 2 MiB');
++  const extraPadNeeded = Math.max(0, 2 * 1024 * 1024 - postBoundaryBytes - 4096);
++  const padEntry = JSON.stringify({
++    created_at: '2026-08-27T00:08:00.000Z',
++    source: 'TOOL',
++    type: 'GENERIC',
++    step_index: 49,
++    content: 'z'.repeat(extraPadNeeded),
++  });
++
++  const allLines = [prefixStep, ...beforeTail, padEntry, boundaryStep, ...tailFillers, tailStep];
++  assert.ok(preBytes + Buffer.byteLength(padEntry) > 0);
++  await writeFile(transcriptPath, `${allLines.join('\n')}\n`, 'utf8');
++
++  let observedStart = 0;
++  _setCreateReadStreamForTests((filePath, options) => {
++    observedStart = options?.start ?? 0;
++    return createReadStream(filePath, options);
++  });
++
++  try {
++    const data = await parseTranscript(transcriptPath);
++    assert.ok(observedStart > 0, 'tail stream should start at aligned offset > 0');
++    assert.equal(data.tools.at(-1)?.name, 'run_command');
++    assert.deepEqual(data.sessionTokens, {
++      inputTokens: 1800,
++      outputTokens: 330,
++      cacheCreationTokens: 200,
++      cacheReadTokens: 25500,
++    });
++  } finally {
++    _setCreateReadStreamForTests(null);
++    if (origAgyConfig === undefined) delete process.env.ANTIGRAVITY_CONFIG_DIR;
++    else process.env.ANTIGRAVITY_CONFIG_DIR = origAgyConfig;
++    await rm(dir, { recursive: true, force: true });
++  }
++});
++
++test('reuses incremental prefix checkpoint on append and invalidates on prefix rewrite', async () => {
++  const dir = await mkdtemp(path.join(tmpdir(), 'agy-hud-checkpoint-'));
++  const configDir = path.join(dir, '.agy-config');
++  const transcriptPath = path.join(dir, 'transcript.jsonl');
++  const origAgyConfig = process.env.ANTIGRAVITY_CONFIG_DIR;
++  process.env.ANTIGRAVITY_CONFIG_DIR = configDir;
++
++  const makeStep = (stepIndex, inputTokens, cacheReadTokens, outputTokens, pad = 0) => JSON.stringify({
++    created_at: `2026-08-27T01:00:${String(stepIndex % 60).padStart(2, '0')}.000Z`,
++    source: 'MODEL',
++    type: 'PLANNER_RESPONSE',
++    status: 'DONE',
++    step_index: stepIndex,
++    input_tokens: inputTokens,
++    cache_read_tokens: cacheReadTokens,
++    output_tokens: outputTokens,
++    ...(pad > 0 ? { thinking: 'x'.repeat(pad) } : {}),
++  });
++
++  const baseLines = [
++    makeStep(1, 1000, 5000, 100, 100),
++    JSON.stringify({
++      created_at: '2026-08-27T00:30:00.000Z',
++      source: 'TOOL',
++      type: 'GENERIC',
++      step_index: 2,
++      content: 'p'.repeat(2 * 1024 * 1024 + 512 * 1024),
++    }),
++    makeStep(3, 400, 8000, 50, 100),
++  ];
++
++  await writeFile(transcriptPath, `${baseLines.join('\n')}\n`, 'utf8');
++  await utimes(transcriptPath, 1710001000, 1710001000);
++
++  try {
++    const first = await parseTranscript(transcriptPath);
++    assert.deepEqual(first.sessionTokens, {
++      inputTokens: 1400,
++      outputTokens: 150,
++      cacheCreationTokens: 0,
++      cacheReadTokens: 13000,
++    });
++
++    const hash = createHash('sha256').update(path.resolve(transcriptPath)).digest('hex');
++    const cacheFile = path.join(configDir, 'plugins', 'agy-hud', 'transcript-cache', `${hash}.json`);
++    const cachePayload = JSON.parse(await readFile(cacheFile, 'utf8'));
++    assert.ok(cachePayload.prefixTokenCheckpoint?.endOffset > 0);
++    assert.equal(typeof cachePayload.prefixTokenCheckpoint?.prefixHash, 'string');
++
++    // Append enough data to advance the 2 MiB tail window past step 3, plus update step 3 and add step 5.
++    const appended = [
++      JSON.stringify({
++        created_at: '2026-08-27T01:10:00.000Z',
++        source: 'TOOL',
++        type: 'GENERIC',
++        step_index: 4,
++        content: 'q'.repeat(2 * 1024 * 1024),
++      }),
++      makeStep(3, 600, 9000, 70),
++      makeStep(5, 250, 10000, 40),
++    ];
++    await appendFile(transcriptPath, `${appended.join('\n')}\n`, 'utf8');
++    await utimes(transcriptPath, 1710001001, 1710001001);
++
++    const second = await parseTranscript(transcriptPath);
++    assert.deepEqual(second.sessionTokens, {
++      inputTokens: 1850,
++      outputTokens: 210,
++      cacheCreationTokens: 0,
++      cacheReadTokens: 24000,
++    });
++
++    // Rewrite prefix in place (step 1 tokens changed); prefixHash mismatch must trigger full prefix rescan.
++    const rewrittenLines = [
++      makeStep(1, 2222, 7777, 333, 100),
++      ...baseLines.slice(1),
++      ...appended,
++    ];
++    await writeFile(transcriptPath, `${rewrittenLines.join('\n')}\n`, 'utf8');
++    await utimes(transcriptPath, 1710001002, 1710001002);
++
++    const third = await parseTranscript(transcriptPath);
++    assert.deepEqual(third.sessionTokens, {
++      inputTokens: 3072,
++      outputTokens: 443,
++      cacheCreationTokens: 0,
++      cacheReadTokens: 26777,
++    });
++  } finally {
++    if (origAgyConfig === undefined) delete process.env.ANTIGRAVITY_CONFIG_DIR;
++    else process.env.ANTIGRAVITY_CONFIG_DIR = origAgyConfig;
++    await rm(dir, { recursive: true, force: true });
++  }
++});
++
++test('deduplicates adjacent legacy assistant usage across the 2 MiB prefix/tail boundary', async () => {
++  const dir = await mkdtemp(path.join(tmpdir(), 'agy-hud-legacy-large-'));
++  const configDir = path.join(dir, '.agy-config');
++  const transcriptPath = path.join(dir, 'transcript.jsonl');
++  const origAgyConfig = process.env.ANTIGRAVITY_CONFIG_DIR;
++  process.env.ANTIGRAVITY_CONFIG_DIR = configDir;
++
++  const dupAssistant = JSON.stringify({
++    type: 'assistant',
++    timestamp: '2024-01-01T00:05:00.000Z',
++    message: {
++      usage: {
++        input_tokens: 100,
++        output_tokens: 25,
++        cache_creation_input_tokens: 10,
++        cache_read_input_tokens: 500,
++      },
++    },
++  });
++  const filler = JSON.stringify({
++    type: 'user',
++    timestamp: '2024-01-01T00:00:00.000Z',
++    message: { content: [{ type: 'text', text: 'w'.repeat(2 * 1024 * 1024 + 512) }] },
++  });
++  // Size [dupAssistant(#2), trailingUser, dupAssistant(#3)] slightly under 2 MiB so `size - 2 MiB`
++  // lands inside dupAssistant(#1), aligning tailStart right at dupAssistant(#2).
++  const emptyTrailingUserBytes = Buffer.byteLength(JSON.stringify({
++    type: 'user',
++    timestamp: '2024-01-01T00:06:00.000Z',
++    message: { content: [{ type: 'text', text: '' }] },
++  }));
++  const dupBytes = Buffer.byteLength(`${dupAssistant}\n`);
++  const targetTailBytes = 2 * 1024 * 1024 - Math.floor(dupBytes / 2);
++  const padLen = Math.max(0, targetTailBytes - emptyTrailingUserBytes - 1 - 2 * dupBytes);
++  const trailingUser = JSON.stringify({
++    type: 'user',
++    timestamp: '2024-01-01T00:06:00.000Z',
++    message: { content: [{ type: 'text', text: 't'.repeat(padLen) }] },
++  });
++
++  const prefixTailStart = Buffer.byteLength(`${[filler, dupAssistant].join('\n')}\n`);
++  const content = `${[filler, dupAssistant, dupAssistant, trailingUser, dupAssistant].join('\n')}\n`;
++  await writeFile(transcriptPath, content, 'utf8');
++
++  let observedStart = 0;
++  _setCreateReadStreamForTests((filePath, options) => {
++    observedStart = options?.start ?? 0;
++    return createReadStream(filePath, options);
++  });
++
++  try {
++    const data = await parseTranscript(transcriptPath);
++    assert.equal(observedStart, prefixTailStart, 'tailStart should align right between the two duplicate entries');
++    // Adjacent pair (even across the boundary) counts once; the third after trailingUser counts once => 2x.
++    assert.deepEqual(data.sessionTokens, {
++      inputTokens: 200,
++      outputTokens: 50,
++      cacheCreationTokens: 20,
++      cacheReadTokens: 1000,
++    });
++  } finally {
++    _setCreateReadStreamForTests(null);
++    if (origAgyConfig === undefined) delete process.env.ANTIGRAVITY_CONFIG_DIR;
++    else process.env.ANTIGRAVITY_CONFIG_DIR = origAgyConfig;
++    await rm(dir, { recursive: true, force: true });
++  }
++});
++
++test('refines lastTurnEndedAt with mtime only when trailing entry is a recent model response', async () => {
++  const dir = await mkdtemp(path.join(tmpdir(), 'agy-hud-turn-end-'));
++  const configDir = path.join(dir, '.agy-config');
++  const transcriptPath = path.join(dir, 'transcript.jsonl');
++  const origAgyConfig = process.env.ANTIGRAVITY_CONFIG_DIR;
++  process.env.ANTIGRAVITY_CONFIG_DIR = configDir;
++
++  const baseMs = Date.UTC(2026, 7, 27, 1, 0, 0);
++  const modelEntry = {
++    created_at: new Date(baseMs).toISOString(),
++    source: 'MODEL',
++    type: 'PLANNER_RESPONSE',
++    status: 'DONE',
++    step_index: 1,
++    input_tokens: 100,
++    cache_read_tokens: 900,
++    output_tokens: 50,
++  };
++  await writeFile(transcriptPath, `${JSON.stringify(modelEntry)}\n`, 'utf8');
++
++  try {
++    // Model finished 18s after step created_at -> lastTurnEndedAt adopts mtime while lastAssistantResponseAt stays T.
++    const ended18s = new Date(baseMs + 18_000);
++    await utimes(transcriptPath, ended18s, ended18s);
++    const modelEnded = await parseTranscript(transcriptPath);
++    assert.equal(modelEnded.lastAssistantResponseAt?.toISOString(), new Date(baseMs).toISOString());
++    assert.ok(modelEnded.lastTurnEndedAt);
++    assert.ok(Math.abs(modelEnded.lastTurnEndedAt.getTime() - ended18s.getTime()) < 1000);
++
++    // Trailing entry is USER_INPUT -> must fall back to lastAssistantResponseAt, not mtime.
++    const userEntry = {
++      created_at: new Date(baseMs + 60_000).toISOString(),
++      source: 'USER_EXPLICIT',
++      type: 'USER_INPUT',
++      step_index: 2,
++    };
++    await appendFile(transcriptPath, `${JSON.stringify(userEntry)}\n`, 'utf8');
++    const userTime = new Date(baseMs + 60_000);
++    await utimes(transcriptPath, userTime, userTime);
++    const afterUser = await parseTranscript(transcriptPath);
++    assert.equal(afterUser.lastTurnEndedAt?.toISOString(), new Date(baseMs).toISOString());
++
++    // Rewrite model-ending transcript with stale mtime (> 30m drift) -> ignore mtime drift and keep created_at.
++    await writeFile(transcriptPath, `${JSON.stringify(modelEntry)}\n`, 'utf8');
++    const staleMtime = new Date(baseMs + 2 * 60 * 60 * 1000);
++    await utimes(transcriptPath, staleMtime, staleMtime);
++    const staleResult = await parseTranscript(transcriptPath);
++    assert.equal(staleResult.lastTurnEndedAt?.toISOString(), new Date(baseMs).toISOString());
++  } finally {
++    if (origAgyConfig === undefined) delete process.env.ANTIGRAVITY_CONFIG_DIR;
++    else process.env.ANTIGRAVITY_CONFIG_DIR = origAgyConfig;
++    await rm(dir, { recursive: true, force: true });
++  }
++});
 diff --git a/tests/config.test.js b/tests/config.test.js
 index 7a11618..9afb42e 100644
 --- a/tests/config.test.js
@@ -1262,23 +2242,89 @@ index e11f51f..90edd9d 100644
    let renderedContext;
    const artifactTodos = [{ content: "Render native quota", status: "in_progress" }];
 diff --git a/tests/prompt-cache.test.js b/tests/prompt-cache.test.js
-index c6d9612..02053cb 100644
+index c6d9612..068a6dd 100644
 --- a/tests/prompt-cache.test.js
 +++ b/tests/prompt-cache.test.js
-@@ -1,6 +1,6 @@
+@@ -1,6 +1,11 @@
  import { test } from 'node:test';
  import assert from 'node:assert/strict';
 -import { formatPromptCacheCountdown, renderPromptCacheLine } from '../dist/render/lines/prompt-cache.js';
-+import { formatPromptCacheCountdown, getSessionCacheHitRate, renderPromptCacheLine } from '../dist/render/lines/prompt-cache.js';
++import {
++  formatPromptCacheCountdown,
++  formatPromptCacheElapsed,
++  getSessionCacheHitRate,
++  renderPromptCacheLine,
++} from '../dist/render/lines/prompt-cache.js';
  import { setLanguage } from '../dist/i18n/index.js';
  
  function stripAnsi(str) {
-@@ -67,3 +67,118 @@ test('renderPromptCacheLine localizes label and expired state', () => {
-     setLanguage('en');
-   }
+@@ -44,26 +49,173 @@ test('formatPromptCacheCountdown returns expired when countdown has elapsed', ()
+   assert.equal(formatPromptCacheCountdown(-1000), 'expired');
  });
+ 
+-test('renderPromptCacheLine shows warning and expired states', () => {
++test('formatPromptCacheElapsed formats seconds, minutes, hours, and days', () => {
++  assert.equal(formatPromptCacheElapsed(-500), '0s');
++  assert.equal(formatPromptCacheElapsed(0), '0s');
++  assert.equal(formatPromptCacheElapsed(12_000), '12s');
++  assert.equal(formatPromptCacheElapsed(200_000), '3m 20s');
++  assert.equal(formatPromptCacheElapsed(3_600_000), '1h');
++  assert.equal(formatPromptCacheElapsed(3_900_000), '1h 5m');
++  assert.equal(formatPromptCacheElapsed(86_400_000), '1d');
++  assert.equal(formatPromptCacheElapsed(90_000_000), '1d 1h');
++});
 +
-+test('renderPromptCacheLine renders hit rate and TTL countdown together in EN and ZH', () => {
++test('renderPromptCacheLine shows active, warning, and expired color states with count-up elapsed time', () => {
+   const ctx = baseContext();
+-  const now = Date.UTC(2024, 0, 1, 0, 5, 0);
++  const now = Date.UTC(2024, 0, 1, 1, 5, 0);
++
++  ctx.transcript.lastAssistantResponseAt = new Date(now - 30_000);
++  const activeRendered = renderPromptCacheLine(ctx, now) ?? '';
++  assert.equal(stripAnsi(activeRendered), 'Cache ⏱ 30s');
++  assert.ok(activeRendered.includes('\x1b[32m'), 'active state should use green');
+ 
+   ctx.transcript.lastAssistantResponseAt = new Date(now - 280_000);
+-  assert.equal(stripAnsi(renderPromptCacheLine(ctx, now) ?? ''), 'Cache ⏱ 0m 20s');
++  const warningRendered = renderPromptCacheLine(ctx, now) ?? '';
++  assert.equal(stripAnsi(warningRendered), 'Cache ⏱ 4m 40s');
++  assert.ok(warningRendered.includes('\x1b[33m'), 'warning state should use yellow');
+ 
+   ctx.transcript.lastAssistantResponseAt = new Date(now - 301_000);
+-  assert.equal(stripAnsi(renderPromptCacheLine(ctx, now) ?? ''), 'Cache ⏱ expired');
++  const expiredRendered = renderPromptCacheLine(ctx, now) ?? '';
++  assert.equal(stripAnsi(expiredRendered), 'Cache ⏱ 5m 1s');
++  assert.ok(expiredRendered.includes('\x1b[2m'), 'expired state should use dim gray without "expired" text');
++
++  ctx.transcript.lastAssistantResponseAt = new Date(now - 3_900_000);
++  assert.equal(stripAnsi(renderPromptCacheLine(ctx, now) ?? ''), 'Cache ⏱ 1h 5m');
+ });
+ 
+-test('renderPromptCacheLine localizes label and expired state', () => {
++test('renderPromptCacheLine prefers lastTurnEndedAt over lastAssistantResponseAt', () => {
++  const ctx = baseContext();
++  const now = Date.UTC(2024, 0, 1, 0, 5, 0);
++  ctx.transcript.lastAssistantResponseAt = new Date(now - 120_000);
++  ctx.transcript.lastTurnEndedAt = new Date(now - 45_000);
++
++  assert.equal(stripAnsi(renderPromptCacheLine(ctx, now) ?? ''), 'Cache ⏱ 45s');
++});
++
++test('renderPromptCacheLine localizes label for elapsed timer', () => {
+   const ctx = baseContext();
+   const now = Date.UTC(2024, 0, 1, 0, 5, 1);
+   ctx.transcript.lastAssistantResponseAt = new Date(now - 301_000);
+ 
+   setLanguage('zh');
+   try {
+-    assert.equal(stripAnsi(renderPromptCacheLine(ctx, now) ?? ''), '缓存 ⏱ 已过期');
++    assert.equal(stripAnsi(renderPromptCacheLine(ctx, now) ?? ''), '缓存 ⏱ 5m 1s');
++  } finally {
++    setLanguage('en');
++  }
++});
++
++test('renderPromptCacheLine renders hit rate and elapsed timer together in EN and ZH', () => {
 +  const ctx = baseContext();
 +  const now = Date.UTC(2024, 0, 1, 0, 0, 28);
 +  ctx.config.display.showCacheHitRate = true;
@@ -1293,19 +2339,19 @@ index c6d9612..02053cb 100644
 +  setLanguage('en');
 +  assert.equal(
 +    stripAnsi(renderPromptCacheLine(ctx, now) ?? ''),
-+    'Cache hit 79.8% (64k/80k) · ⏱ 4m 32s',
++    'Cache hit 79.8% (64k/80k) · ⏱ 28s',
 +  );
 +
 +  setLanguage('zh');
 +  try {
 +    assert.equal(
 +      stripAnsi(renderPromptCacheLine(ctx, now) ?? ''),
-+      '缓存 命中 79.8% (64k/80k) · ⏱ 4m 32s',
++      '缓存 命中 79.8% (64k/80k) · ⏱ 28s',
 +    );
-+  } finally {
-+    setLanguage('en');
-+  }
-+});
+   } finally {
+     setLanguage('en');
+   }
+ });
 +
 +test('renderPromptCacheLine omits hit rate when sessionTokens is missing or zero', () => {
 +  const ctx = baseContext();
@@ -1392,3 +2438,25 @@ index c6d9612..02053cb 100644
 +  assert.equal(hit.totalInputTokens, 100000);
 +  assert.equal(hit.percent, 60);
 +});
+diff --git a/tests/render.test.js b/tests/render.test.js
+index 962e916..2de5b1a 100644
+--- a/tests/render.test.js
++++ b/tests/render.test.js
+@@ -412,7 +412,7 @@ test('render expanded layout includes prompt cache as its own opt-in element', (
+   ctx.transcript.lastAssistantResponseAt = new Date(Date.now() - 45_000);
+ 
+   const lines = captureRenderLines(ctx);
+-  assert.ok(lines.some(line => line.includes('Cache ⏱ 4m 15s')), `should render prompt cache line, got: ${lines.join(' | ')}`);
++  assert.ok(lines.some(line => /Cache ⏱ 4[56]s/.test(line)), `should render prompt cache line, got: ${lines.join(' | ')}`);
+ });
+ 
+ test('renderSessionLine omits project name when cwd is undefined', () => {
+@@ -454,7 +454,7 @@ test('renderSessionLine includes prompt cache countdown when enabled', () => {
+   ctx.transcript.lastAssistantResponseAt = new Date(Date.now() - 30_000);
+ 
+   const line = stripAnsi(renderSessionLine(ctx));
+-  assert.ok(line.includes('Cache ⏱ 4m 30s'), `should include prompt cache countdown, got: ${line}`);
++  assert.ok(/Cache ⏱ 3[01]s/.test(line), `should include prompt cache elapsed time, got: ${line}`);
+ });
+ 
+ test('renderSessionLine hides session name by default', () => {
