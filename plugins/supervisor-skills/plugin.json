@@ -1,0 +1,9 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "supervisor-skills",
+  "displayName": "Supervisor Skills",
+  "version": "2.1",
+  "description": "HKUST DIAL 科研方法论与论文写作技能集（10 项核心技能 + 2 项社区技能）。",
+  "repository": "https://github.com/HKUSTDial/Supervisor-Skills",
+  "skills": ["others"]
+}

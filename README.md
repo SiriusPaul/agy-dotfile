@@ -11,7 +11,10 @@
    - 修复 `~/.gemini/antigravity/brain/...` 与 `antigravity-cli/brain/...` 路径回退及状态字段归一化。
 2. **`fast-io` 插件**（[`plugins/fast-io`](plugins/fast-io)）
    - 面向 `agy` CLI 的工具合并、并行读取与精简回答规则（优先 `rg`，无 `rg` 时回退 `git grep` / `grep`）。
-3. **全局偏好模板**（[`settings.template.json`](settings.template.json)）
+3. **`supervisor-skills` 插件**（[`plugins/supervisor-skills`](plugins/supervisor-skills)）
+   - HKUST DIAL 科研方法论与论文写作技能集（10 项核心技能 + 2 项社区技能），安装时通过 `git sparse-checkout` 仅检出 `skills/` 与 `others/`（跳过 `assets/` 与 `handbook/`）。
+   - 支持 `agy plugin disable/enable supervisor-skills` 一键启停，并自动软链到 `~/.agents/skills/` 供 Codex 等其他 Agent 共用。
+4. **全局偏好模板**（[`settings.template.json`](settings.template.json)）
    - 开启全屏 alt-screen 模式（`"altScreenMode": "always"`）、主题、默认模型、语音及通用权限，已剔除本机绝对路径与 OAuth 凭证。
 
 ## 新机器安装

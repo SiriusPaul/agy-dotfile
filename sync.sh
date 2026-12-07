@@ -26,6 +26,28 @@ mkdir -p "$SCRIPT_DIR/plugins/fast-io/rules"
 cp "$FAST_IO_DIR/plugin.json" "$SCRIPT_DIR/plugins/fast-io/plugin.json"
 cp "$FAST_IO_DIR/rules/AGENTS.md" "$SCRIPT_DIR/plugins/fast-io/rules/AGENTS.md"
 
+if [ -d "$PLUGINS_DIR/supervisor-skills/.git" ]; then
+  echo "==> Syncing supervisor-skills upstream & plugin.json..."
+  SUP_DIR="$PLUGINS_DIR/supervisor-skills"
+  SUP_REPO="git@github.com:HKUSTDial/Supervisor-Skills.git"
+  SUP_HTTPS_REPO="https://github.com/HKUSTDial/Supervisor-Skills.git"
+  SUP_SPARSE_PATHS="skills others"
+  if [ -f "$SCRIPT_DIR/plugins/supervisor-skills/UPSTREAM" ]; then
+    eval "$(
+      # shellcheck source=/dev/null
+      . "$SCRIPT_DIR/plugins/supervisor-skills/UPSTREAM"
+      printf 'SUP_REPO=%q\nSUP_HTTPS_REPO=%q\nSUP_SPARSE_PATHS=%q\n' \
+        "${REPO:-$SUP_REPO}" "${HTTPS_REPO:-$SUP_HTTPS_REPO}" "${SPARSE_PATHS:-$SUP_SPARSE_PATHS}"
+    )"
+  fi
+  SUP_COMMIT="$(git -C "$SUP_DIR" rev-parse HEAD)"
+  mkdir -p "$SCRIPT_DIR/plugins/supervisor-skills"
+  printf 'REPO=%s\nHTTPS_REPO=%s\nBASE_COMMIT=%s\nSPARSE_PATHS="%s"\n' \
+    "$SUP_REPO" "$SUP_HTTPS_REPO" "$SUP_COMMIT" "$SUP_SPARSE_PATHS" \
+    > "$SCRIPT_DIR/plugins/supervisor-skills/UPSTREAM"
+  cp "$SUP_DIR/plugin.json" "$SCRIPT_DIR/plugins/supervisor-skills/plugin.json"
+fi
+
 echo "==> Syncing sanitized settings.template.json..."
 node - "$CONFIG_DIR/settings.json" "$SCRIPT_DIR/settings.template.json" <<'EOF'
 const fs = require('node:fs');

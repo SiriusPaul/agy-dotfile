@@ -1,0 +1,4 @@
+REPO=git@github.com:HKUSTDial/Supervisor-Skills.git
+HTTPS_REPO=https://github.com/HKUSTDial/Supervisor-Skills.git
+BASE_COMMIT=364d96236dab51eacbeb45bcfb56ebd7e3938d5c
+SPARSE_PATHS="skills others"

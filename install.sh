@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CONFIG_DIR="${ANTIGRAVITY_CONFIG_DIR:-$HOME/.gemini/antigravity-cli}"
 PLUGINS_DIR="${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}"
+AGENTS_SKILLS_DIR="${AGY_AGENTS_SKILLS_DIR:-$HOME/.agents/skills}"
 
 for cmd in git node npm; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -62,6 +63,67 @@ mkdir -p "$PLUGINS_DIR/fast-io/rules"
 cp "$SCRIPT_DIR/plugins/fast-io/plugin.json" "$PLUGINS_DIR/fast-io/plugin.json"
 cp "$SCRIPT_DIR/plugins/fast-io/rules/AGENTS.md" "$PLUGINS_DIR/fast-io/rules/AGENTS.md"
 
+echo "==> Step C2: Installing supervisor-skills plugin & linking to $AGENTS_SKILLS_DIR..."
+eval "$(
+  # shellcheck source=/dev/null
+  . "$SCRIPT_DIR/plugins/supervisor-skills/UPSTREAM"
+  printf 'SUP_REPO=%q\nSUP_HTTPS_REPO=%q\nSUP_COMMIT=%q\nSUP_SPARSE_PATHS=%q\n' \
+    "$REPO" "$HTTPS_REPO" "$BASE_COMMIT" "$SPARSE_PATHS"
+)"
+SUP_PRIMARY_URL="${SUPERVISOR_SKILLS_REPO_OVERRIDE:-$SUP_REPO}"
+SUP_DIR="$PLUGINS_DIR/supervisor-skills"
+
+fetch_sparse_commit() {
+  local dir="$1"
+  local commit="$2"
+  git -C "$dir" fetch --depth 1 --filter=blob:none origin "$commit" 2>/dev/null \
+    || git -C "$dir" fetch --depth 1 origin "$commit" 2>/dev/null
+}
+
+if [ ! -d "$SUP_DIR/.git" ]; then
+  mkdir -p "$SUP_DIR"
+  git -C "$SUP_DIR" init -b main
+  git -C "$SUP_DIR" remote add origin "$SUP_PRIMARY_URL"
+  git -C "$SUP_DIR" sparse-checkout init --cone
+  # shellcheck disable=SC2086
+  git -C "$SUP_DIR" sparse-checkout set $SUP_SPARSE_PATHS
+  if ! fetch_sparse_commit "$SUP_DIR" "$SUP_COMMIT"; then
+    if [ -z "${SUPERVISOR_SKILLS_REPO_OVERRIDE:-}" ]; then
+      git -C "$SUP_DIR" remote set-url origin "$SUP_HTTPS_REPO"
+      fetch_sparse_commit "$SUP_DIR" "$SUP_COMMIT"
+    else
+      exit 1
+    fi
+  fi
+  git -C "$SUP_DIR" checkout -B main FETCH_HEAD
+else
+  git -C "$SUP_DIR" sparse-checkout init --cone
+  # shellcheck disable=SC2086
+  git -C "$SUP_DIR" sparse-checkout set $SUP_SPARSE_PATHS
+  if ! git -C "$SUP_DIR" cat-file -e "${SUP_COMMIT}^{commit}" 2>/dev/null; then
+    if ! fetch_sparse_commit "$SUP_DIR" "$SUP_COMMIT"; then
+      if [ -z "${SUPERVISOR_SKILLS_REPO_OVERRIDE:-}" ]; then
+        git -C "$SUP_DIR" remote set-url origin "$SUP_HTTPS_REPO"
+        fetch_sparse_commit "$SUP_DIR" "$SUP_COMMIT"
+      else
+        exit 1
+      fi
+    fi
+  fi
+  git -C "$SUP_DIR" reset --hard "$SUP_COMMIT"
+fi
+
+cp "$SCRIPT_DIR/plugins/supervisor-skills/plugin.json" "$SUP_DIR/plugin.json"
+
+mkdir -p "$AGENTS_SKILLS_DIR"
+for parent in $SUP_SPARSE_PATHS; do
+  [ -d "$SUP_DIR/$parent" ] || continue
+  for skill_dir in "$SUP_DIR/$parent"/*; do
+    [ -f "$skill_dir/SKILL.md" ] || continue
+    ln -sfn "$skill_dir" "$AGENTS_SKILLS_DIR/$(basename "$skill_dir")"
+  done
+done
+
 echo "==> Step D: Merging settings.template.json into $CONFIG_DIR/settings.json..."
 node - "$SCRIPT_DIR/settings.template.json" "$CONFIG_DIR/settings.json" <<'EOF'
 const fs = require('node:fs');
@@ -109,7 +171,8 @@ EOF
 
 echo "==> Step E: Verification..."
 if command -v agy >/dev/null 2>&1; then
-  agy plugin validate "$PLUGINS_DIR/fast-io" || echo "Warning: agy plugin validate failed (ignoring on older CLI)" >&2
+  agy plugin validate "$PLUGINS_DIR/fast-io" || echo "Warning: agy plugin validate failed for fast-io (ignoring on older CLI)" >&2
+  agy plugin validate "$PLUGINS_DIR/supervisor-skills" || echo "Warning: agy plugin validate failed for supervisor-skills (ignoring on older CLI)" >&2
 fi
 
 if ! command -v rg >/dev/null 2>&1; then
