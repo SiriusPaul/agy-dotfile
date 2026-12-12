@@ -3537,10 +3537,10 @@ index 0000000..297183c
 +}
 diff --git a/src/telemetry.ts b/src/telemetry.ts
 new file mode 100644
-index 0000000..c2ed4b1
+index 0000000..6c86562
 --- /dev/null
 +++ b/src/telemetry.ts
-@@ -0,0 +1,873 @@
+@@ -0,0 +1,997 @@
 +/**
 + * Turn telemetry: output speed, time breakdown and a live activity model.
 + *
@@ -3562,13 +3562,14 @@ index 0000000..c2ed4b1
 +import { createHash } from 'node:crypto';
 +import { getHudPluginDir } from './antigravity-config-dir.js';
 +
-+export const TELEMETRY_STATE_VERSION = 5;
++export const TELEMETRY_STATE_VERSION = 6;
 +
 +const MAX_RECENT = 60;
 +const MAX_TPS_HISTORY = 30;
 +const MAX_PENDING = 50;
 +const MAX_PLANNER_TOKENS = 300;
 +const MAX_FILES = 40;
++const MAX_TASKS = 20;
 +const MAX_REPLY_CHARS = 8000;
 +const MIN_SPEED_SAMPLE_MS = 500;
 +const MIN_SPEED_SAMPLE_TOKENS = 20;
@@ -3628,6 +3629,19 @@ index 0000000..c2ed4b1
 +  at: number | null;
 +}
 +
++export type BackgroundTaskStatus = 'running' | 'done' | 'failed' | 'canceled' | 'stopped';
++
++export interface BackgroundTask {
++  id: string;
++  fullId: string;
++  description: string;
++  logPath: string | null;
++  status: BackgroundTaskStatus;
++  exitCode?: number | null;
++  startedAt: number | null;
++  endedAt: number | null;
++}
++
 +export interface TelemetryState {
 +  version: number;
 +  hasHookEvents: boolean;
@@ -3665,6 +3679,7 @@ index 0000000..c2ed4b1
 +  // transcript-derived
 +  model: string | null;
 +  files: string[];
++  tasks?: BackgroundTask[];
 +  contextTokens: number | null;
 +  cacheReadTokens: number;
 +  inputTokens: number;
@@ -3701,6 +3716,7 @@ index 0000000..c2ed4b1
 +  recent: TimelineItem[];
 +  topTools: Array<{ name: string; ms: number; count: number }>;
 +  files: string[];
++  tasks: BackgroundTask[];
 +  model: string | null;
 +  contextTokens: number | null;
 +  cacheHit: { read: number; total: number; percent: number } | null;
@@ -3738,6 +3754,7 @@ index 0000000..c2ed4b1
 +    toolTotals: {},
 +    model: null,
 +    files: [],
++    tasks: [],
 +    contextTokens: null,
 +    cacheReadTokens: 0,
 +    inputTokens: 0,
@@ -4019,6 +4036,103 @@ index 0000000..c2ed4b1
 +  if (state.files.length > MAX_FILES) state.files.length = MAX_FILES;
 +}
 +
++function upsertTask(state: TelemetryState, patch: Partial<BackgroundTask> & { fullId: string }): void {
++  if (!state.tasks) state.tasks = [];
++  const shortId = patch.fullId.includes('/') ? patch.fullId.slice(patch.fullId.lastIndexOf('/') + 1) : patch.fullId;
++  const existing = state.tasks.find((t) => t.fullId === patch.fullId || t.id === shortId);
++  if (existing) {
++    if (patch.description) existing.description = patch.description;
++    if (patch.logPath) existing.logPath = patch.logPath;
++    if (patch.status && !(patch.status === 'running' && existing.status !== 'running')) {
++      existing.status = patch.status;
++    }
++    if (patch.exitCode !== undefined) existing.exitCode = patch.exitCode;
++    if (patch.startedAt !== undefined && existing.startedAt === null) existing.startedAt = patch.startedAt;
++    if (patch.endedAt !== undefined) existing.endedAt = patch.endedAt;
++    return;
++  }
++  state.tasks.push({
++    id: shortId,
++    fullId: patch.fullId,
++    description: patch.description ?? shortId,
++    logPath: patch.logPath ?? null,
++    status: patch.status ?? 'running',
++    exitCode: patch.exitCode ?? null,
++    startedAt: patch.startedAt ?? null,
++    endedAt: patch.endedAt ?? null,
++  });
++  if (state.tasks.length > MAX_TASKS) state.tasks.splice(0, state.tasks.length - MAX_TASKS);
++}
++
++function applyTaskTranscriptEntry(state: TelemetryState, type: string, line: string, at: number | null): void {
++  if (!line.includes('background task') && !line.includes('Task id ') && !line.includes('cancelled.') && !line.includes('canceled.')) return;
++  let content: unknown;
++  try {
++    content = (JSON.parse(line) as { content?: unknown }).content;
++  } catch {
++    return;
++  }
++  if (typeof content !== 'string' || !content) return;
++
++  if (type === 'GENERIC') {
++    const startMatch = /^Tool is running as a background task with task id:\s*([A-Za-z0-9_/-]+)\s*$/m.exec(content);
++    if (startMatch) {
++      const fullId = startMatch[1].trim();
++      const descMatch = /^Task Description:\s*([^\n]+)/m.exec(content);
++      const logMatch = /^Task logs are available at:\s*file:\/\/([^\s\n]+)/m.exec(content);
++      upsertTask(state, {
++        fullId,
++        description: descMatch?.[1]?.trim() || fullId,
++        logPath: logMatch?.[1]?.trim() || null,
++        status: 'running',
++        startedAt: at,
++      });
++      return;
++    }
++    const cancelMatch = /^Task "([A-Za-z0-9_/-]+)" cancell?ed\.\s*$/m.exec(content);
++    if (cancelMatch) {
++      upsertTask(state, { fullId: cancelMatch[1].trim(), status: 'canceled', endedAt: at });
++    }
++    return;
++  }
++
++  if (type === 'SYSTEM_MESSAGE') {
++    if (content.includes('background tasks have been stopped due to server restart')) {
++      for (const task of state.tasks ?? []) {
++        if (task.status === 'running') {
++          task.status = 'stopped';
++          if (task.endedAt === null) task.endedAt = at;
++        }
++      }
++      return;
++    }
++    const finishedMatch = /Task id "([^"]+)" finished with result:/.exec(content);
++    if (finishedMatch) {
++      const codeMatch = /Command exited with code (\d+)/.exec(content);
++      const exitCode = codeMatch ? Number(codeMatch[1]) : null;
++      const logMatch = /Log:\s*file:\/\/([^\s\n]+)/.exec(content);
++      upsertTask(state, {
++        fullId: finishedMatch[1].trim(),
++        status: exitCode !== null && exitCode !== 0 ? 'failed' : 'done',
++        exitCode,
++        logPath: logMatch?.[1]?.trim() || undefined,
++        endedAt: at,
++      });
++      return;
++    }
++    const canceledMatch = /Task id "([^"]+)" was cancell?ed/.exec(content);
++    if (canceledMatch) {
++      const logMatch = /Log:\s*file:\/\/([^\s\n]+)/.exec(content);
++      upsertTask(state, {
++        fullId: canceledMatch[1].trim(),
++        status: 'canceled',
++        logPath: logMatch?.[1]?.trim() || undefined,
++        endedAt: at,
++      });
++    }
++  }
++}
++
 +function applyPlannerTokens(state: TelemetryState, stepIndex: number, tokens: number): void {
 +  const pendingIndex = state.pending.findIndex((p) => p.stepIndex === stepIndex);
 +  if (pendingIndex >= 0) {
@@ -4066,6 +4180,9 @@ index 0000000..c2ed4b1
 +  if (typeMatch && !state.firstPrompt && (typeMatch[1] === 'USER_INPUT' || typeMatch[1] === 'SYSTEM_MESSAGE')) {
 +    const prompt = extractPrompt(line);
 +    if (prompt) state.firstPrompt = prompt;
++  }
++  if (typeMatch && (typeMatch[1] === 'GENERIC' || typeMatch[1] === 'SYSTEM_MESSAGE')) {
++    applyTaskTranscriptEntry(state, typeMatch[1], line, at);
 +  }
 +  if (!typeMatch || typeMatch[1] !== 'PLANNER_RESPONSE') return;
 +
@@ -4319,6 +4436,12 @@ index 0000000..c2ed4b1
 +    ? { read: state.cacheReadTokens, total: totalInput, percent: (state.cacheReadTokens / totalInput) * 100 }
 +    : null;
 +
++  const tasks = [...(state.tasks ?? [])].sort((a, b) => {
++    const ra = a.status === 'running' ? 0 : 1;
++    const rb = b.status === 'running' ? 0 : 1;
++    return ra - rb || (b.startedAt ?? 0) - (a.startedAt ?? 0);
++  });
++
 +  return {
 +    hasHookEvents: state.hasHookEvents,
 +    firstEventAt: state.firstEventAt ?? null,
@@ -4345,6 +4468,7 @@ index 0000000..c2ed4b1
 +    recent: [...state.recent],
 +    topTools,
 +    files: [...state.files],
++    tasks,
 +    model: state.model,
 +    contextTokens: state.contextTokens,
 +    cacheHit,
@@ -4505,10 +4629,10 @@ index 0000000..4bb5bd6
 +}
 diff --git a/src/watch/agents.ts b/src/watch/agents.ts
 new file mode 100644
-index 0000000..fdd6d82
+index 0000000..5666b65
 --- /dev/null
 +++ b/src/watch/agents.ts
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,311 @@
 +/**
 + * Subagent tracking for the sidebar. Subagent conversations write their own
 + * hook events (`sub: true`) and session meta with `root` = parent id.
@@ -4524,6 +4648,13 @@ index 0000000..fdd6d82
 +} from '../telemetry.js';
 +import { resolveTranscriptPath, type SessionCandidate } from './follow.js';
 +
++export interface AgentStepDetail {
++  stepIndex: number;
++  kind: 'gen' | 'tool';
++  title: string;
++  lines: string[];
++}
++
 +export interface AgentView {
 +  cid: string;
 +  prompt: string | null;
@@ -4531,14 +4662,159 @@ index 0000000..fdd6d82
 +  model: string | null;
 +  startedAt: number | null;
 +  summary: TelemetrySummary;
++  stepDetails?: Record<string, AgentStepDetail>;
 +}
 +
 +const MAX_FULL_REPLY_CHARS = 16_000;
 +const MAX_FULL_TRANSCRIPT_BYTES = 8 * 1024 * 1024;
++const MAX_STEP_OUTPUT_LINES = 14;
++const MAX_STEP_LINE_CHARS = 300;
 +
 +interface FullReplyCache {
 +  key: string;
 +  text: string | null;
++}
++
++interface StepDetailCache {
++  key: string;
++  details: Record<string, AgentStepDetail>;
++}
++
++function cleanGenericToolOutput(raw: string): string[] {
++  const lines = raw.replace(/\r\n?/g, '\n').split('\n');
++  let i = 0;
++  while (i < lines.length && /^(Created At|Completed At):\s/.test(lines[i])) i += 1;
++  const body = lines.slice(i).filter((l, idx, arr) => !(idx === arr.length - 1 && l === ''));
++  if (body.length <= MAX_STEP_OUTPUT_LINES) {
++    return body.map((l) => (l.length > MAX_STEP_LINE_CHARS ? `${l.slice(0, MAX_STEP_LINE_CHARS)}…` : l));
++  }
++  return [
++    ...body.slice(0, MAX_STEP_OUTPUT_LINES).map((l) => (l.length > MAX_STEP_LINE_CHARS ? `${l.slice(0, MAX_STEP_LINE_CHARS)}…` : l)),
++    `… (+${body.length - MAX_STEP_OUTPUT_LINES} lines)`,
++  ];
++}
++
++function formatToolArgs(args: Record<string, unknown> | undefined): string[] {
++  if (!args || typeof args !== 'object') return [];
++  const out: string[] = [];
++  for (const [k, v] of Object.entries(args)) {
++    const raw = typeof v === 'string' ? (cleanMessageArg(v).text ?? v) : JSON.stringify(v);
++    if (!raw) continue;
++    const single = raw.replace(/\s+/g, ' ').trim();
++    out.push(`${k}: ${single.length > 200 ? `${single.slice(0, 200)}…` : single}`);
++  }
++  return out;
++}
++
++/**
++ * Parse per-step rich details (thinking, token counts, tool args & outputs)
++ * from a subagent's compact `transcript.jsonl`, keyed by `step_index`.
++ */
++export function readAgentStepDetails(transcriptPath: string | null): Record<string, AgentStepDetail> {
++  if (!transcriptPath) return {};
++  let stat: fs.Stats;
++  try {
++    stat = fs.statSync(transcriptPath);
++  } catch {
++    return {};
++  }
++  if (stat.size <= 0 || stat.size > MAX_FULL_TRANSCRIPT_BYTES) return {};
++  let text: string;
++  try {
++    text = fs.readFileSync(transcriptPath, 'utf8');
++  } catch {
++    return {};
++  }
++
++  interface RawEntry {
++    step_index?: number;
++    type?: string;
++    thinking?: string;
++    content?: string;
++    input_tokens?: number;
++    cache_read_tokens?: number;
++    output_tokens?: number;
++    tool_calls?: Array<{ name?: string; args?: Record<string, unknown> }>;
++  }
++
++  const entries: RawEntry[] = [];
++  for (const line of text.split('\n')) {
++    if (!line.trim()) continue;
++    try {
++      entries.push(JSON.parse(line) as RawEntry);
++    } catch {
++      // ignore malformed line
++    }
++  }
++
++  const details: Record<string, AgentStepDetail> = {};
++  for (let i = 0; i < entries.length; i += 1) {
++    const e = entries[i];
++    if (typeof e.step_index !== 'number') continue;
++    if (e.type === 'PLANNER_RESPONSE') {
++      const lines: string[] = [];
++      const tokParts: string[] = [];
++      if (typeof e.input_tokens === 'number') tokParts.push(`in ${e.input_tokens}`);
++      if (typeof e.cache_read_tokens === 'number' && e.cache_read_tokens > 0) tokParts.push(`cache ${e.cache_read_tokens}`);
++      if (typeof e.output_tokens === 'number') tokParts.push(`out ${e.output_tokens}`);
++      if (tokParts.length > 0) lines.push(`tokens: ${tokParts.join(' · ')}`);
++      if (typeof e.thinking === 'string' && e.thinking.trim()) {
++        const thought = e.thinking.replace(/\s+/g, ' ').trim();
++        lines.push(`thinking: ${thought.length > 360 ? `${thought.slice(0, 360)}…` : thought}`);
++      }
++      if (Array.isArray(e.tool_calls) && e.tool_calls.length > 0) {
++        for (const call of e.tool_calls) {
++          const name = call?.name || 'tool';
++          const argLines = formatToolArgs(call?.args);
++          lines.push(`call ${name}${argLines.length > 0 ? ` (${argLines[0]})` : ''}`);
++        }
++        // Attach tool call args to the immediately following GENERIC tool outputs
++        let callIdx = 0;
++        for (let j = i + 1; j < entries.length && callIdx < e.tool_calls.length; j += 1) {
++          const next = entries[j];
++          if (next.type === 'PLANNER_RESPONSE') break;
++          if (next.type !== 'GENERIC' || typeof next.step_index !== 'number') continue;
++          const call = e.tool_calls[callIdx++];
++          const toolLines: string[] = [];
++          for (const a of formatToolArgs(call?.args)) toolLines.push(a);
++          if (typeof next.content === 'string' && next.content.trim()) {
++            const outLines = cleanGenericToolOutput(next.content);
++            if (outLines.length > 0) {
++              if (toolLines.length > 0) toolLines.push('output:');
++              toolLines.push(...outLines);
++            }
++          }
++          details[`tool:${next.step_index}`] = {
++            stepIndex: next.step_index,
++            kind: 'tool',
++            title: call?.name || 'tool',
++            lines: toolLines,
++          };
++        }
++      }
++      if (typeof e.content === 'string' && e.content.trim()) {
++        const body = e.content.replace(/\r\n?/g, '\n').trim();
++        lines.push(`text: ${body.length > 360 ? `${body.slice(0, 360)}…` : body}`);
++      }
++      details[`gen:${e.step_index}`] = {
++        stepIndex: e.step_index,
++        kind: 'gen',
++        title: 'model',
++        lines,
++      };
++    } else if (e.type === 'GENERIC' && !details[`tool:${e.step_index}`]) {
++      const outLines = typeof e.content === 'string' && e.content.trim() ? cleanGenericToolOutput(e.content) : [];
++      if (outLines.length > 0) {
++        details[`tool:${e.step_index}`] = {
++          stepIndex: e.step_index,
++          kind: 'tool',
++          title: 'tool',
++          lines: outLines,
++        };
++      }
++    }
++  }
++  return details;
 +}
 +
 +/**
@@ -4590,6 +4866,7 @@ index 0000000..fdd6d82
 +export class AgentTracker {
 +  private readers = new Map<string, TelemetryReader>();
 +  private fullReplies = new Map<string, FullReplyCache>();
++  private stepCaches = new Map<string, StepDetailCache>();
 +
 +  private resolveReply(cid: string, transcriptPath: string | null, summary: TelemetrySummary): string | null {
 +    if (!summary.lastReplyTruncated || summary.lastReplyStep === null || !transcriptPath) {
@@ -4612,7 +4889,23 @@ index 0000000..fdd6d82
 +    return text ?? summary.lastReply;
 +  }
 +
-+  update(children: SessionCandidate[], now: number): AgentView[] {
++  private resolveStepDetails(cid: string, transcriptPath: string | null): Record<string, AgentStepDetail> {
++    if (!transcriptPath) return {};
++    let stat: fs.Stats;
++    try {
++      stat = fs.statSync(transcriptPath);
++    } catch {
++      return {};
++    }
++    const key = `${stat.size}:${stat.mtimeMs}`;
++    const cached = this.stepCaches.get(cid);
++    if (cached && cached.key === key) return cached.details;
++    const details = readAgentStepDetails(transcriptPath);
++    this.stepCaches.set(cid, { key, details });
++    return details;
++  }
++
++  update(children: SessionCandidate[], now: number, detailCid: string | null = null): AgentView[] {
 +    const seen = new Set<string>();
 +    const views: AgentView[] = [];
 +    for (const child of children) {
@@ -4631,12 +4924,14 @@ index 0000000..fdd6d82
 +        model: child.model ?? summary.model ?? null,
 +        startedAt: child.firstTs ?? summary.firstEventAt ?? summary.turn.start,
 +        summary,
++        stepDetails: detailCid === child.cid ? this.resolveStepDetails(child.cid, reader.transcript.path) : undefined,
 +      });
 +    }
 +    for (const cid of [...this.readers.keys()]) {
 +      if (!seen.has(cid)) {
 +        this.readers.delete(cid);
 +        this.fullReplies.delete(cid);
++        this.stepCaches.delete(cid);
 +      }
 +    }
 +    const rank = (v: AgentView) => (v.summary.activity.kind === 'idle' ? 1 : 0);
@@ -4646,6 +4941,7 @@ index 0000000..fdd6d82
 +  reset(): void {
 +    this.readers.clear();
 +    this.fullReplies.clear();
++    this.stepCaches.clear();
 +  }
 +}
 diff --git a/src/watch/follow.ts b/src/watch/follow.ts
@@ -4939,10 +5235,10 @@ index 0000000..e7bcddb
 +}
 diff --git a/src/watch/index.ts b/src/watch/index.ts
 new file mode 100644
-index 0000000..33e5393
+index 0000000..ba3b63f
 --- /dev/null
 +++ b/src/watch/index.ts
-@@ -0,0 +1,638 @@
+@@ -0,0 +1,725 @@
 +#!/usr/bin/env node
 +/**
 + * agy-hud watch: a live, interactive sidebar for agy.
@@ -4963,7 +5259,7 @@ index 0000000..33e5393
 +import { fileURLToPath } from 'node:url';
 +import { realpathSync } from 'node:fs';
 +import { loadConfig } from '../config.js';
-+import { TelemetryReader, getEventsPath, getSessionsDir, getTelemetryDataDir, summarizeTelemetry } from '../telemetry.js';
++import { TelemetryReader, getEventsPath, getSessionsDir, getTelemetryDataDir, summarizeTelemetry, type BackgroundTask } from '../telemetry.js';
 +import {
 +  listAllSessions,
 +  listChildren,
@@ -4977,6 +5273,7 @@ index 0000000..33e5393
 +  renderFrameWithHits,
 +  hitAt,
 +  hitActionKey,
++  stepItemId,
 +  RAIL_MAX_WIDTH,
 +  type FileRow,
 +  type Hit,
@@ -5092,8 +5389,25 @@ index 0000000..33e5393
 +  return rows;
 +}
 +
++function sortByDirectory(rows: FileRow[]): FileRow[] {
++  const dirKey = (d: string) => {
++    const idx = d.lastIndexOf('/');
++    return idx < 0 ? '' : d.slice(0, idx);
++  };
++  const baseKey = (d: string) => {
++    const idx = d.lastIndexOf('/');
++    return idx < 0 ? d : d.slice(idx + 1);
++  };
++  return rows.sort((a, b) => {
++    const da = dirKey(a.display ?? a.path);
++    const db = dirKey(b.display ?? b.path);
++    return da.localeCompare(db) || baseKey(a.display ?? a.path).localeCompare(baseKey(b.display ?? b.path));
++  });
++}
++
 +export function buildFileRows(touched: string[], git: GitTracker, cwd: string | null = null): FileRow[] {
-+  const rows: FileRow[] = [];
++  const touchedRows: FileRow[] = [];
++  const otherRows: FileRow[] = [];
 +  const seen = new Set<string>();
 +  const display = (file: string): string => {
 +    if (cwd && file.startsWith(`${cwd}/`)) return file.slice(cwd.length + 1);
@@ -5107,17 +5421,16 @@ index 0000000..33e5393
 +    seen.add(file);
 +    const info = git.info.get(file);
 +    if (!info && !fs.existsSync(file)) continue; // deleted temp files etc.
-+    rows.push({ path: file, display: display(file), touched: true, status: info?.status ?? null, added: info?.added ?? null, removed: info?.removed ?? null });
++    touchedRows.push({ path: file, display: display(file), touched: true, status: info?.status ?? null, added: info?.added ?? null, removed: info?.removed ?? null });
 +  }
 +  if (git.cwdRepo) {
 +    const others = [...git.info.entries()]
-+      .filter(([file, info]) => !seen.has(file) && info.repo === git.cwdRepo)
-+      .sort((a, b) => a[0].localeCompare(b[0]));
++      .filter(([file, info]) => !seen.has(file) && info.repo === git.cwdRepo);
 +    for (const [file, info] of others) {
-+      rows.push({ path: file, display: display(file), touched: false, status: info.status, added: info.added, removed: info.removed });
++      otherRows.push({ path: file, display: display(file), touched: false, status: info.status, added: info.added, removed: info.removed });
 +    }
 +  }
-+  return rows;
++  return [...sortByDirectory(touchedRows), ...sortByDirectory(otherRows)];
 +}
 +
 +function followLabel(args: WatchArgs): string {
@@ -5163,6 +5476,7 @@ index 0000000..33e5393
 +  const git = new GitTracker();
 +  const agentTracker = new AgentTracker();
 +  let agents: AgentView[] = [];
++  let tasks: BackgroundTask[] = [];
 +  let files: FileRow[] = [];
 +
 +  const ui: {
@@ -5234,12 +5548,34 @@ index 0000000..33e5393
 +    });
 +  };
 +
++  const openTask = (task: BackgroundTask, keepScroll = false) => {
++    ui.previewFile = task.logPath;
++    const prev = ui.preview;
++    const header = [
++      `Task: ${task.id} (${task.status}${task.exitCode !== null && task.exitCode !== undefined ? `, exit ${task.exitCode}` : ''})`,
++      `Command: ${task.description}`,
++      task.logPath ? `Log: ${task.logPath}` : '',
++      '',
++    ].filter((l, i, arr) => i < arr.length - 1 || l !== '');
++    const logDoc = task.logPath ? readFilePreview(task.logPath) : { title: task.id, kind: 'text' as const, lines: ['(no log file)'] };
++    ui.preview = {
++      type: 'task',
++      taskId: task.id,
++      doc: { title: task.id, kind: 'text', lines: [...header, ...logDoc.lines], note: logDoc.note },
++      scroll: keepScroll && prev?.type === 'task' ? prev.scroll : 0,
++      wrap: prev?.type === 'task' ? prev.wrap : true,
++    };
++    draw();
++  };
++
 +  let lastPreviewRefresh = 0;
 +  const buildModel = (now: number): WatchModel => {
 +    refreshFollow(now);
 +    reader?.poll();
 +    const summary = reader ? summarizeTelemetry(reader.state, now) : null;
-+    agents = agentTracker.update(children, now);
++    const detailCid = ui.preview?.type === 'agent' ? (ui.preview.cid ?? null) : null;
++    agents = agentTracker.update(children, now, detailCid);
++    tasks = summary?.tasks ?? [];
 +    files = buildFileRows(summary?.files ?? [], git, current?.cwd ?? null);
 +    void git.refresh(summary?.files ?? [], current?.cwd ?? null).then((changed) => {
 +      if (changed) draw();
@@ -5247,8 +5583,14 @@ index 0000000..33e5393
 +    if (ui.preview?.type === 'file' && ui.previewFile && now - lastPreviewRefresh > 3000) {
 +      lastPreviewRefresh = now;
 +      openFile(ui.previewFile, true);
++    } else if (ui.preview?.type === 'task' && ui.preview.taskId && now - lastPreviewRefresh > 2000) {
++      const t = tasks.find((x) => x.id === ui.preview?.taskId);
++      if (t && t.status === 'running') {
++        lastPreviewRefresh = now;
++        openTask(t, true);
++      }
 +    }
-+    const count = ui.tab === 'files' ? files.length : ui.tab === 'agents' ? agents.length : 0;
++    const count = ui.tab === 'files' ? files.length : ui.tab === 'agents' ? (agents.length + tasks.length) : 0;
 +    ui.selected[ui.tab] = Math.max(0, Math.min(ui.selected[ui.tab], Math.max(0, count - 1)));
 +    return {
 +      session: current ? toWatchSession(current) : null,
@@ -5261,6 +5603,7 @@ index 0000000..33e5393
 +      selected: ui.selected[ui.tab],
 +      files,
 +      agents,
++      tasks,
 +      quota: buildQuotaRows(current?.status ?? null, now),
 +      preview: ui.preview,
 +      collapsed: ui.collapsed,
@@ -5340,7 +5683,19 @@ index 0000000..33e5393
 +  process.on('SIGUSR2', () => setCollapsed(!ui.collapsed));
 +
 +  const pageRows = () => Math.max(1, (out.rows || 30) - 6);
-+  const listCount = () => (ui.tab === 'files' ? files.length : ui.tab === 'agents' ? agents.length : 0);
++  const listCount = () => (ui.tab === 'files' ? files.length : ui.tab === 'agents' ? (agents.length + tasks.length) : 0);
++
++  const toggleAllAgentSteps = () => {
++    if (ui.preview?.type !== 'agent' || !ui.preview.cid) return;
++    const a = agents.find((x) => x.cid === ui.preview?.cid);
++    if (!a) return;
++    const currentExpanded = ui.preview.expandedSteps ?? [];
++    if (currentExpanded.length > 0) {
++      ui.preview.expandedSteps = [];
++    } else {
++      ui.preview.expandedSteps = a.summary.recent.map(stepItemId);
++    }
++  };
 +
 +  const handleKey = (key: string) => {
 +    if (key === '\x1b[I') return; // FocusIn
@@ -5382,6 +5737,9 @@ index 0000000..33e5393
 +            openFile(ui.previewFile);
 +          }
 +          break;
++        case 'e':
++          if (p.type === 'agent') toggleAllAgentSteps();
++          break;
 +        case '\x03': quit(0); break;
 +        default: break;
 +      }
@@ -5403,8 +5761,14 @@ index 0000000..33e5393
 +        if (ui.tab === 'files' && files[ui.selected.files]) {
 +          ui.fileMode = 'diff';
 +          openFile(files[ui.selected.files].path);
-+        } else if (ui.tab === 'agents' && agents[ui.selected.agents]) {
-+          ui.preview = { type: 'agent', cid: agents[ui.selected.agents].cid, scroll: 0, wrap: true };
++        } else if (ui.tab === 'agents') {
++          const selIdx = ui.selected.agents;
++          if (selIdx < agents.length && agents[selIdx]) {
++            ui.preview = { type: 'agent', cid: agents[selIdx].cid, expandedSteps: [], scroll: 0, wrap: true };
++          } else if (tasks[selIdx - agents.length]) {
++            openTask(tasks[selIdx - agents.length]);
++            return;
++          }
 +        } else if (ui.tab === 'overview') {
 +          ui.tab = 'files';
 +        }
@@ -5440,7 +5804,26 @@ index 0000000..33e5393
 +        if (a) {
 +          ui.tab = 'agents';
 +          ui.selected.agents = action.index;
-+          ui.preview = { type: 'agent', cid: a.cid, scroll: 0, wrap: true };
++          ui.preview = { type: 'agent', cid: a.cid, expandedSteps: [], scroll: 0, wrap: true };
++        }
++        break;
++      }
++      case 'task': {
++        const t = tasks[action.index];
++        if (t) {
++          ui.tab = 'agents';
++          ui.selected.agents = agents.length + action.index;
++          openTask(t);
++          return;
++        }
++        break;
++      }
++      case 'step': {
++        if (ui.preview?.type === 'agent') {
++          const set = new Set(ui.preview.expandedSteps ?? []);
++          if (set.has(action.id)) set.delete(action.id);
++          else set.add(action.id);
++          ui.preview.expandedSteps = [...set];
 +        }
 +        break;
 +      }
@@ -5455,7 +5838,7 @@ index 0000000..33e5393
 +        break;
 +      }
 +      case 'back': ui.preview = null; ui.previewFile = null; break;
-+      case 'toggle': handleKey(action.what === 'diff' ? 'd' : 'w'); return;
++      case 'toggle': handleKey(action.what === 'diff' ? 'd' : action.what === 'wrap' ? 'w' : 'e'); return;
 +      case 'collapse': setCollapsed(true); return;
 +      case 'expand': setCollapsed(false); return;
 +      default: break;
@@ -5747,10 +6130,10 @@ index 0000000..4f81b84
 +}
 diff --git a/src/watch/render.ts b/src/watch/render.ts
 new file mode 100644
-index 0000000..4191e1e
+index 0000000..b49f3f4
 --- /dev/null
 +++ b/src/watch/render.ts
-@@ -0,0 +1,930 @@
+@@ -0,0 +1,1113 @@
 +/**
 + * Pure frame renderer for the live sidebar (`agy-hud watch`).
 + *
@@ -5759,7 +6142,7 @@ index 0000000..4191e1e
 + * Agents (subagents of the followed conversation, with details).
 + */
 +import * as path from 'node:path';
-+import type { TelemetrySummary, TimelineItem } from '../telemetry.js';
++import type { BackgroundTask, TelemetrySummary, TimelineItem } from '../telemetry.js';
 +import { codePointCellWidth } from '../render/width.js';
 +import { formatTps } from '../render/lines/speed.js';
 +import type { PreviewDoc } from './preview.js';
@@ -5800,9 +6183,11 @@ index 0000000..4191e1e
 +}
 +
 +export interface WatchPreview {
-+  type: 'file' | 'agent';
++  type: 'file' | 'agent' | 'task';
 +  doc?: PreviewDoc;
 +  cid?: string;
++  taskId?: string;
++  expandedSteps?: string[];
 +  scroll: number;
 +  wrap: boolean;
 +}
@@ -5818,6 +6203,7 @@ index 0000000..4191e1e
 +  selected?: number;
 +  files?: FileRow[];
 +  agents?: AgentView[];
++  tasks?: BackgroundTask[];
 +  quota?: QuotaRow[];
 +  preview?: WatchPreview | null;
 +  collapsed?: boolean;
@@ -5829,9 +6215,11 @@ index 0000000..4191e1e
 +  | { type: 'tab'; tab: WatchTab }
 +  | { type: 'file'; index: number }
 +  | { type: 'agent'; index: number }
++  | { type: 'task'; index: number }
++  | { type: 'step'; id: string }
 +  | { type: 'openPath'; path: string }
 +  | { type: 'back' }
-+  | { type: 'toggle'; what: 'diff' | 'wrap' }
++  | { type: 'toggle'; what: 'diff' | 'wrap' | 'expand' }
 +  | { type: 'collapse' }
 +  | { type: 'expand' };
 +
@@ -5841,6 +6229,8 @@ index 0000000..4191e1e
 +    case 'tab': return `tab:${action.tab}`;
 +    case 'file': return `file:${action.index}`;
 +    case 'agent': return `agent:${action.index}`;
++    case 'task': return `task:${action.index}`;
++    case 'step': return `step:${action.id}`;
 +    case 'openPath': return `openPath:${action.path}`;
 +    case 'toggle': return `toggle:${action.what}`;
 +    default: return action.type;
@@ -5913,6 +6303,8 @@ index 0000000..4191e1e
 +    time: 'Time',
 +    turn: 'Turn',
 +    agents: 'Agents',
++    tasks: 'Tasks',
++    bgTasks: 'Background Tasks',
 +    activity: 'Activity',
 +    files: 'Files',
 +    overview: 'Overview',
@@ -5922,16 +6314,21 @@ index 0000000..4191e1e
 +    out: 'out',
 +    running: 'running',
 +    done: 'done',
++    failed: 'failed',
++    canceled: 'canceled',
++    stopped: 'stopped',
 +    noFiles: 'no file changes yet',
-+    noAgents: 'no subagents in this conversation',
++    noAgents: 'no subagents or background tasks yet',
 +    other: 'other changes',
 +    prompt: 'Task',
 +    reply: 'Result',
 +    waitingReply: 'running, no reply yet…',
++    noStepDetail: '(no extra details)',
 +    keysOverview: '1-3 tabs · q quit',
 +    keysList: 'j/k move · ⏎ open · 1-3 · q',
 +    keysFile: 'j/k scroll · d diff/file · w wrap · esc',
-+    keysAgent: 'j/k scroll · esc back',
++    keysTask: 'j/k scroll · w wrap · esc back',
++    keysAgent: 'j/k scroll · e expand · esc back',
 +  },
 +  zh: {
 +    waiting: '等待 agy 会话…',
@@ -5954,6 +6351,8 @@ index 0000000..4191e1e
 +    time: '耗时',
 +    turn: '本轮',
 +    agents: '子代理',
++    tasks: '后台',
++    bgTasks: '后台任务',
 +    activity: '最近',
 +    files: '文件',
 +    overview: '概览',
@@ -5963,16 +6362,21 @@ index 0000000..4191e1e
 +    out: '输出',
 +    running: '运行中',
 +    done: '完成',
++    failed: '失败',
++    canceled: '已取消',
++    stopped: '已停止',
 +    noFiles: '暂无文件改动',
-+    noAgents: '本会话没有子代理',
++    noAgents: '本会话暂无子代理或后台任务',
 +    other: '其他改动',
 +    prompt: '任务',
 +    reply: '返回',
 +    waitingReply: '运行中，尚未返回…',
++    noStepDetail: '（无更多详情）',
 +    keysOverview: '1-3 切换 · q 退出',
 +    keysList: 'j/k 选择 · ⏎ 打开 · q',
 +    keysFile: 'j/k 滚动 · d diff/原文 · w 换行 · esc',
-+    keysAgent: 'j/k 滚动 · esc 返回',
++    keysTask: 'j/k 滚动 · w 换行 · esc 返回',
++    keysAgent: 'j/k 滚动 · e 展开 · esc 返回',
 +  },
 +} as const;
 +
@@ -6201,11 +6605,15 @@ index 0000000..4191e1e
 +  const tab = model.tab ?? 'overview';
 +  const files = model.files?.length ?? 0;
 +  const agents = model.agents ?? [];
-+  const running = agents.filter((a) => a.summary.activity.kind !== 'idle').length;
++  const tasks = model.tasks ?? model.summary?.tasks ?? [];
++  const runningAgents = agents.filter((a) => a.summary.activity.kind !== 'idle').length;
++  const runningTasks = tasks.filter((t) => t.status === 'running').length;
++  const total3 = agents.length + tasks.length;
++  const running3 = runningAgents + runningTasks;
 +  const items: Array<[WatchTab, string]> = [
 +    ['overview', `1 ${T.overview}`],
 +    ['files', `2 ${T.files}${files ? ` ${files}` : ''}`],
-+    ['agents', `3 ${T.agents}${agents.length ? ` ${running ? `${running}/` : ''}${agents.length}` : ''}`],
++    ['agents', `3 ${T.agents}${total3 ? ` ${running3 ? `${running3}/` : ''}${total3}` : ''}`],
 +  ];
 +  const spans: Span[] = [];
 +  let x = 0;
@@ -6308,8 +6716,6 @@ index 0000000..4191e1e
 +    out(`${label(T.ctx)}${pct !== null ? `${bar(pct, barW)} ` : ''}${tail}${pct !== null ? ` ${Math.round(pct)}%` : ''}`);
 +  }
 +
-+  quotaLines(model.quota ?? []).forEach((line, i) => out(`${i === 0 ? label(T.quota) : cont}${line}`));
-+
 +  if (s?.cacheHit) {
 +    const pct = s.cacheHit.percent;
 +    const pctText = `${pct.toFixed(1)}% ${T.hit}`;
@@ -6321,6 +6727,8 @@ index 0000000..4191e1e
 +    }
 +    out(`${label(T.cache)}${colored}${miss}`);
 +  }
++
++  quotaLines(model.quota ?? []).forEach((line, i) => out(`${i === 0 ? label(T.quota) : cont}${line}`));
 +
 +  if (s && (s.lastTps !== null || s.avgTps !== null)) {
 +    const p = s.estimated ? '~' : '';
@@ -6353,6 +6761,17 @@ index 0000000..4191e1e
 +    const agentsAction: HitAction = { type: 'tab', tab: 'agents' };
 +    const row = `${label(T.agents)}${text}`;
 +    out(isHovered(ctx, agentsAction) ? hoverRow(row) : row, agentsAction);
++  }
++
++  const tasks = model.tasks ?? s?.tasks ?? [];
++  if (tasks.length > 0) {
++    const running = tasks.filter((t) => t.status === 'running').length;
++    const text = running > 0
++      ? `${c.cyan(`${running} ${T.running}`)}${c.dim(` · ${tasks.length - running} ${T.done}`)}`
++      : c.dim(`${tasks.length} ${T.done}`);
++    const tasksAction: HitAction = { type: 'tab', tab: 'agents' };
++    const row = `${label(T.tasks)}${text}`;
++    out(isHovered(ctx, tasksAction) ? hoverRow(row) : row, tasksAction);
 +  }
 +
 +  // Compact activity: just the last few steps.
@@ -6388,6 +6807,12 @@ index 0000000..4191e1e
 +  return c.inv(padRight(text.replace(ANSI_RE, ''), width));
 +}
 +
++function splitFileDir(displayPath: string): { dir: string; base: string } {
++  const idx = displayPath.lastIndexOf('/');
++  if (idx < 0) return { dir: '.', base: displayPath };
++  return { dir: displayPath.slice(0, idx) || '/', base: displayPath.slice(idx + 1) };
++}
++
 +function fileList(ctx: Ctx, out: Out, rows: number): void {
 +  const { model, T, IW } = ctx;
 +  const files = model.files ?? [];
@@ -6397,36 +6822,89 @@ index 0000000..4191e1e
 +    return;
 +  }
 +  const sel = Math.min(model.selected ?? 0, files.length - 1);
-+  const start = Math.max(0, Math.min(sel - Math.floor(rows / 2), files.length - rows));
-+  let used = 0;
-+  for (let i = start; i < files.length && used < rows; i += 1) {
++
++  type Entry =
++    | { kind: 'section'; text: string }
++    | { kind: 'dir'; text: string }
++    | { kind: 'file'; index: number; row: FileRow; base: string; indent: boolean };
++
++  const entries: Entry[] = [];
++  let prevGroup: boolean | null = null;
++  let prevDir: string | null = null;
++  let selVisualRow = 0;
++
++  for (let i = 0; i < files.length; i += 1) {
 +    const row = files[i];
-+    const prev = files[i - 1];
-+    if (!row.touched && (i === start || prev?.touched) && used < rows - 1) {
-+      out(section(T.other, IW));
-+      used += 1;
++    if (!row.touched && prevGroup !== false) {
++      entries.push({ kind: 'section', text: section(T.other, IW) });
++      prevDir = null;
 +    }
-+    const stats = fileStats(row);
-+    const name = truncateLeft(row.display ?? relPath(row.path, session.cwd), Math.max(4, IW - displayWidth(stats) - 4));
-+    const line = spread(`${statusBadge(row.status)} ${row.touched ? name : c.dim(name)}`, stats, IW);
-+    const action: HitAction = { type: 'file', index: i };
-+    out(i === sel ? selectedRow(line, IW) : isHovered(ctx, action) ? hoverRow(line) : line, action);
-+    used += 1;
++    prevGroup = row.touched;
++    const disp = row.display ?? relPath(row.path, session.cwd);
++    const { dir, base } = splitFileDir(disp);
++    if (dir !== '.' && dir !== prevDir) {
++      entries.push({ kind: 'dir', text: c.dim(`▸ ${truncateLeft(`${dir}/`, Math.max(4, IW - 2))}`) });
++    }
++    prevDir = dir;
++    if (i === sel) selVisualRow = entries.length;
++    entries.push({ kind: 'file', index: i, row, base, indent: dir !== '.' });
++  }
++
++  let start = Math.max(0, Math.min(selVisualRow - Math.floor(rows / 2), entries.length - rows));
++  if (start > 0 && entries[start]?.kind === 'file' && entries[start - 1]?.kind === 'dir') {
++    start -= 1;
++  }
++  const slice = entries.slice(start, start + rows);
++  for (const e of slice) {
++    if (e.kind === 'section' || e.kind === 'dir') {
++      out(e.text);
++      continue;
++    }
++    const stats = fileStats(e.row);
++    const prefix = e.indent ? '  ' : '';
++    const nameRoom = Math.max(4, IW - displayWidth(stats) - (e.indent ? 6 : 4));
++    const name = truncateToWidth(e.base, nameRoom);
++    const line = spread(`${prefix}${statusBadge(e.row.status)} ${e.row.touched ? name : c.dim(name)}`, stats, IW);
++    const action: HitAction = { type: 'file', index: e.index };
++    out(e.index === sel ? selectedRow(line, IW) : isHovered(ctx, action) ? hoverRow(line) : line, action);
++  }
++}
++
++function taskIcon(status: BackgroundTask['status']): string {
++  switch (status) {
++    case 'running': return c.cyan('◷');
++    case 'done': return c.green('✅');
++    case 'failed': return c.red('✗');
++    case 'canceled': return c.yellow('⊘');
++    case 'stopped': return c.dim('■');
++  }
++}
++
++function taskStateLabel(status: BackgroundTask['status'], T: Text): string {
++  switch (status) {
++    case 'running': return T.running;
++    case 'done': return T.done;
++    case 'failed': return T.failed;
++    case 'canceled': return T.canceled;
++    case 'stopped': return T.stopped;
 +  }
 +}
 +
 +function agentList(ctx: Ctx, out: Out, rows: number): void {
 +  const { model, T, IW, now } = ctx;
 +  const agents = model.agents ?? [];
-+  if (agents.length === 0) {
++  const tasks = model.tasks ?? model.summary?.tasks ?? [];
++  const total = agents.length + tasks.length;
++  if (total === 0) {
 +    out(c.dim(T.noAgents));
 +    return;
 +  }
-+  const sel = Math.min(model.selected ?? 0, agents.length - 1);
-+  const perAgent = 3;
-+  const visible = Math.max(1, Math.floor(rows / perAgent));
-+  const start = Math.max(0, Math.min(sel - Math.floor(visible / 2), agents.length - visible));
-+  for (let i = start; i < agents.length && i < start + visible; i += 1) {
++  const sel = Math.min(model.selected ?? 0, total - 1);
++
++  type Block = { itemIndex: number | null; lines: Array<{ text: string; hit?: HitAction }> };
++  const blocks: Block[] = [];
++
++  for (let i = 0; i < agents.length; i += 1) {
 +    const a = agents[i];
 +    const act = a.summary.activity;
 +    const since = act.since ?? null;
@@ -6442,13 +6920,56 @@ index 0000000..4191e1e
 +    if (a.summary.avgTps !== null) stats.push(`${formatTps(a.summary.avgTps)} tok/s`);
 +    const hit: HitAction = { type: 'agent', index: i };
 +    const hovered = isHovered(ctx, hit);
-+    out(i === sel ? selectedRow(head, IW) : hovered ? hoverRow(head) : head, hit);
-+    out(prompt, hit);
-+    out(`  ${c.dim(stats.join(' · '))}`, hit);
++    blocks.push({
++      itemIndex: i,
++      lines: [
++        { text: i === sel ? selectedRow(head, IW) : hovered ? hoverRow(head) : head, hit },
++        { text: prompt, hit },
++        { text: `  ${c.dim(stats.join(' · '))}`, hit },
++      ],
++    });
 +  }
++
++  if (tasks.length > 0) {
++    blocks.push({ itemIndex: null, lines: [{ text: section(`${T.bgTasks} (${tasks.length})`, IW) }] });
++    for (let j = 0; j < tasks.length; j += 1) {
++      const t = tasks[j];
++      const itemIdx = agents.length + j;
++      const stateText = t.exitCode !== null && t.exitCode !== undefined && t.exitCode !== 0
++        ? `${taskStateLabel(t.status, T)} (${t.exitCode})`
++        : taskStateLabel(t.status, T);
++      const end = t.status === 'running' ? now : (t.endedAt ?? now);
++      const elapsed = t.startedAt ? formatElapsed(end - t.startedAt) : '';
++      const head = spread(`${taskIcon(t.status)} ${c.bold(t.id)} ${c.dim(stateText)}`, c.dim(elapsed), IW);
++      const desc = `  ${c.dim(truncateToWidth(t.description.replace(/\s+/g, ' '), IW - 2))}`;
++      const hit: HitAction = { type: 'task', index: j };
++      const hovered = isHovered(ctx, hit);
++      blocks.push({
++        itemIndex: itemIdx,
++        lines: [
++          { text: itemIdx === sel ? selectedRow(head, IW) : hovered ? hoverRow(head) : head, hit },
++          { text: desc, hit },
++        ],
++      });
++    }
++  }
++
++  // Flatten blocks into visual lines and center viewport on selected item
++  const flat: Array<{ text: string; hit?: HitAction; itemIndex: number | null }> = [];
++  let selLine = 0;
++  for (const b of blocks) {
++    if (b.itemIndex === sel) selLine = flat.length;
++    for (const l of b.lines) flat.push({ ...l, itemIndex: b.itemIndex });
++  }
++  const start = Math.max(0, Math.min(selLine - Math.floor(rows / 2), flat.length - rows));
++  for (const l of flat.slice(start, start + rows)) out(l.text, l.hit);
 +}
 +
-+function previewLines(ctx: Ctx): { title: string; lines: string[]; keys: string } {
++export function stepItemId(item: TimelineItem): string {
++  return `${item.kind}:${item.stepIndex ?? item.start}`;
++}
++
++function previewLines(ctx: Ctx): { title: string; lines: string[]; rowHits?: Map<number, HitAction>; keys: string } {
 +  const { model, T, IW } = ctx;
 +  const p = model.preview as WatchPreview;
 +  const session = model.session as WatchSession;
@@ -6456,6 +6977,8 @@ index 0000000..4191e1e
 +    const a = (model.agents ?? []).find((x) => x.cid === p.cid);
 +    if (!a) return { title: p.cid ?? '', lines: [c.dim('(agent no longer tracked)')], keys: T.keysAgent };
 +    const lines: string[] = [];
++    const rowHits = new Map<number, HitAction>();
++    const expanded = new Set(p.expandedSteps ?? []);
 +    lines.push(`${activityIcon(a.summary.activity.kind)} ${c.dim(a.cid)}`);
 +    lines.push(c.dim(`${T.prompt}:`));
 +    for (const l of wrapLines([(a.prompt ?? '').replace(/\s+/g, ' ')], IW - 2, displayWidth, truncateToWidth)) lines.push(`  ${l}`);
@@ -6474,11 +6997,40 @@ index 0000000..4191e1e
 +      lines.push('');
 +    }
 +    lines.push(section(T.activity, IW));
-+    for (const item of a.summary.recent.slice().reverse()) lines.push(timelineRow(item, IW, session.cwd));
-+    return { title: a.model ?? a.cid, lines, keys: T.keysAgent };
++    for (const item of a.summary.recent.slice().reverse()) {
++      const id = stepItemId(item);
++      const isOpen = expanded.has(id);
++      const marker = isOpen ? c.cyan('▾') : c.dim('▸');
++      rowHits.set(lines.length, { type: 'step', id });
++      lines.push(`${marker} ${timelineRow(item, Math.max(8, IW - 2), session.cwd)}`);
++      if (isOpen) {
++        const detail = a.stepDetails?.[id]
++          ?? (item.kind === 'gen' && typeof item.stepIndex === 'number' ? a.stepDetails?.[`gen:${item.stepIndex + 1}`] : undefined);
++        const detailLines: string[] = [];
++        if (detail && detail.lines.length > 0) {
++          detailLines.push(...detail.lines);
++        } else {
++          if (item.detail) detailLines.push(`arg: ${item.detail}`);
++          if (typeof item.tokens === 'number') detailLines.push(`output: ${item.tokens} tokens`);
++          detailLines.push(`duration: ${formatDur(item.durMs)}`);
++          if (detailLines.length === 0) detailLines.push(T.noStepDetail);
++        }
++        for (const dl of wrapLines(detailLines, Math.max(8, IW - 4), displayWidth, truncateToWidth)) {
++          lines.push(`  ${c.dim('│')} ${c.dim(dl)}`);
++        }
++      }
++    }
++    return { title: a.model ?? a.cid, lines, rowHits, keys: T.keysAgent };
 +  }
 +  const doc = p.doc as PreviewDoc;
 +  const base = p.wrap ? wrapLines(doc.lines, IW, displayWidth, truncateToWidth) : doc.lines;
++  if (p.type === 'task') {
++    return {
++      title: `${doc.title}${doc.note ? ` (${doc.note})` : ''}`,
++      lines: base,
++      keys: T.keysTask,
++    };
++  }
 +  return {
 +    title: `${doc.kind === 'diff' ? 'diff ' : ''}${relPath(doc.title, session.cwd)}${doc.note ? ` (${doc.note})` : ''}`,
 +    lines: base,
@@ -6539,9 +7091,11 @@ index 0000000..4191e1e
 +    rows.push(quotaColor(q.remaining)(`${Math.round(q.remaining)}%`));
 +  }
 +  const running = (model.agents ?? []).filter((a) => a.summary.activity.kind !== 'idle').length;
-+  if (running > 0) {
++  const runningTasks = (model.tasks ?? s?.tasks ?? []).filter((t) => t.status === 'running').length;
++  if (running > 0 || runningTasks > 0) {
 +    rows.push('');
-+    rows.push(c.yellow(`🤖${running}`));
++    if (running > 0) rows.push(c.yellow(`🤖${running}`));
++    if (runningTasks > 0) rows.push(c.cyan(`◷${runningTasks}`));
 +  }
 +  return rows;
 +}
@@ -6624,19 +7178,31 @@ index 0000000..4191e1e
 +    const scroll = Math.max(0, Math.min(model.preview.scroll, maxScroll));
 +    model.preview.scroll = scroll;
 +    const clip = model.preview.wrap || model.preview.type === 'agent' ? truncateToWidth : clipToWidth;
-+    for (const l of pv.lines.slice(scroll, scroll + rows)) lines.push(pad + clip(l, IW));
++    pv.lines.slice(scroll, scroll + rows).forEach((l, idx) => {
++      const rowHit = pv.rowHits?.get(scroll + idx);
++      if (rowHit) addHits(lines.length, rowHit);
++      const rendered = rowHit && isHovered(ctx, rowHit) ? hoverRow(l) : l;
++      lines.push(pad + clip(rendered, IW));
++    });
 +    const pos = pv.lines.length > rows ? ` ${scroll + 1}-${Math.min(pv.lines.length, scroll + rows)}/${pv.lines.length}` : '';
 +    if (model.mouse) {
 +      // Clickable buttons instead of a key hint.
++      const hasExpanded = (model.preview.expandedSteps?.length ?? 0) > 0;
 +      const buttons: Array<[string, HitAction]> = model.preview.type === 'file'
 +        ? [
 +          ['[d] diff/file', { type: 'toggle', what: 'diff' }],
 +          ['[w] wrap', { type: 'toggle', what: 'wrap' }],
 +          ['[esc] back', { type: 'back' }],
 +        ]
-+        : [
-+          ['[esc] back', { type: 'back' }],
-+        ];
++        : model.preview.type === 'task'
++          ? [
++            ['[w] wrap', { type: 'toggle', what: 'wrap' }],
++            ['[esc] back', { type: 'back' }],
++          ]
++          : [
++            [hasExpanded ? '[e] collapse' : '[e] expand', { type: 'toggle', what: 'expand' }],
++            ['[esc] back', { type: 'back' }],
++          ];
 +      let x = 0;
 +      const styledButtons = buttons.map(([label, action]) => {
 +        const w = displayWidth(label);
@@ -6683,10 +7249,10 @@ index 0000000..4191e1e
 +}
 diff --git a/tests/telemetry.test.js b/tests/telemetry.test.js
 new file mode 100644
-index 0000000..19b0b9c
+index 0000000..dd36417
 --- /dev/null
 +++ b/tests/telemetry.test.js
-@@ -0,0 +1,706 @@
+@@ -0,0 +1,835 @@
 +import { test } from 'node:test';
 +import assert from 'node:assert/strict';
 +import { mkdtemp, rm, writeFile, appendFile, readFile } from 'node:fs/promises';
@@ -7392,4 +7958,133 @@ index 0000000..19b0b9c
 +  assert.match(railPlain, /\bcache\b/);
 +  assert.match(railPlain, /\b85%/);
 +  for (const line of hoveredRail.lines) assert.ok(displayWidth(line) <= 8);
++});
++
++test('background task tracking, directory-grouped files, Cache-before-Quota, and expandable subagent steps', async () => {
++  const { renderFrameWithHits, hitAt, stepItemId } = await import('../dist/watch/render.js');
++  const { readAgentStepDetails } = await import('../dist/watch/agents.js');
++
++  // 1. Background tasks parsed from GENERIC and SYSTEM_MESSAGE transcript lines
++  const st = createTelemetryState();
++  ingestTranscriptLines(st, [
++    JSON.stringify({
++      step_index: 10, type: 'GENERIC', created_at: new Date(T0).toISOString(),
++      content: 'Tool is running as a background task with task id: root/task-10\nTask Description: npm run build\nTask logs are available at: file:///tmp/task-10.log',
++    }),
++    JSON.stringify({
++      step_index: 12, type: 'SYSTEM_MESSAGE', created_at: new Date(T0 + 5000).toISOString(),
++      content: 'Task id "root/task-10" finished with result:\nCommand exited with code 0.',
++    }),
++    JSON.stringify({
++      step_index: 15, type: 'GENERIC', created_at: new Date(T0 + 6000).toISOString(),
++      content: 'Tool is running as a background task with task id: root/task-15\nTask Description: sleep 60\nTask logs are available at: file:///tmp/task-15.log',
++    }),
++  ].join('\n'));
++  const sum = summarizeTelemetry(st, T0 + 9000);
++  assert.equal(sum.tasks.length, 2);
++  assert.equal(sum.tasks[0].id, 'task-15');
++  assert.equal(sum.tasks[0].status, 'running');
++  assert.equal(sum.tasks[1].id, 'task-10');
++  assert.equal(sum.tasks[1].status, 'done');
++
++  // 2. Overview puts Cache above Quota and shows running Tasks
++  const ov = renderFrameWithHits({
++    session: { cid: 'root', cwd: '/repo', pane: null, title: null, model: 'Gemini 4', agentState: null, confirmPending: false, contextUsedTokens: 1000, contextWindowSize: 10000, contextPercent: 10, statusTs: T0 },
++    summary: { ...sum, cacheHit: { read: 900, total: 1000, percent: 90 } },
++    followLabel: 'latest',
++    lang: 'en',
++    cacheTtlSeconds: 300,
++    quota: [{ pool: 'Gemini', window: '5h', remaining: 80, resetInSeconds: 3600, current: true }],
++    tasks: sum.tasks,
++    tab: 'overview',
++  }, 60, 24, T0 + 9000);
++  const ovLines = ov.lines.map(stripAnsi);
++  const cacheIdx = ovLines.findIndex((l) => l.includes('Cache'));
++  const quotaIdx = ovLines.findIndex((l) => l.includes('Quota'));
++  assert.ok(cacheIdx > 0 && quotaIdx > cacheIdx, `Expected Cache (${cacheIdx}) before Quota (${quotaIdx})`);
++  assert.ok(ovLines.some((l) => l.includes('Tasks') && l.includes('1 running')));
++
++  // 3. Collapsed rail shows running task indicator ◷1
++  const rail = renderFrameWithHits({
++    session: { cid: 'root', cwd: '/repo', pane: null, title: null, model: 'Gemini 4', agentState: null, confirmPending: false, contextUsedTokens: 1000, contextWindowSize: 10000, contextPercent: 10, statusTs: T0 },
++    summary: sum,
++    followLabel: 'latest',
++    lang: 'en',
++    cacheTtlSeconds: 300,
++    tasks: sum.tasks,
++    collapsed: true,
++  }, 8, 18, T0 + 9000);
++  assert.match(rail.lines.map(stripAnsi).join('\n'), /◷1/);
++
++  // 4. Files tab groups files by directory header
++  const filesFrame = renderFrameWithHits({
++    session: { cid: 'root', cwd: '/repo', pane: null, title: null, model: 'M', agentState: null, confirmPending: false, contextUsedTokens: 100, contextWindowSize: 1000, contextPercent: 10, statusTs: T0 },
++    summary: sum,
++    followLabel: 'latest',
++    lang: 'en',
++    cacheTtlSeconds: 300,
++    tab: 'files',
++    files: [
++      { path: '/repo/README.md', display: 'README.md', touched: true, status: 'M', added: 5, removed: 1 },
++      { path: '/repo/src/watch/index.ts', display: 'src/watch/index.ts', touched: true, status: 'M', added: 10, removed: 2 },
++      { path: '/repo/src/watch/render.ts', display: 'src/watch/render.ts', touched: true, status: 'A', added: 20, removed: 0 },
++    ],
++  }, 60, 20, T0 + 9000);
++  const fLines = filesFrame.lines.map(stripAnsi);
++  assert.ok(fLines.some((l) => l.includes('▸ src/watch/')), 'should show directory header');
++  const renderRow = fLines.findIndex((l) => l.includes('render.ts') && !l.includes('src/watch/render.ts'));
++  assert.ok(renderRow > 0, 'should show indented basename under directory header');
++  assert.deepEqual(hitAt(filesFrame.hits, 10, renderRow), { type: 'file', index: 2 });
++
++  // 5. Subagent step details + click-to-expand in preview
++  const dir = await mkdtemp(path.join(tmpdir(), 'agy-steps-'));
++  try {
++    const trPath = path.join(dir, 'transcript.jsonl');
++    await writeFile(trPath, [
++      JSON.stringify({
++        step_index: 1, type: 'PLANNER_RESPONSE', created_at: new Date(T0).toISOString(),
++        input_tokens: 500, cache_read_tokens: 400, output_tokens: 120,
++        thinking: 'Checking render module.',
++        tool_calls: [{ name: 'read_file', args: { Path: '/repo/src/watch/render.ts' } }],
++      }),
++      JSON.stringify({
++        step_index: 2, type: 'GENERIC', created_at: new Date(T0 + 500).toISOString(),
++        content: 'Created At: 2026-12-12\nCompleted At: 2026-12-12\nShowing lines 1-10\nexport function renderFrame() {}',
++      }),
++    ].join('\n'));
++    const details = readAgentStepDetails(trPath);
++    assert.ok(details['gen:1'].lines.some((l) => l.includes('Checking render module.')));
++    assert.ok(details['tool:2'].lines.some((l) => l.includes('/repo/src/watch/render.ts')));
++    assert.ok(details['tool:2'].lines.some((l) => l.includes('export function renderFrame')));
++
++    const item = { kind: 'tool', label: 'read_file', detail: '/repo/src/watch/render.ts', start: T0 + 500, durMs: 120, stepIndex: 2 };
++    const stepId = stepItemId(item);
++    const agent = {
++      cid: 'sub-1', prompt: 'Inspect', reply: 'Done', model: 'Gemini 4', startedAt: T0,
++      summary: { ...sum, activity: { kind: 'idle', since: T0 + 1000 }, recent: [item] },
++      stepDetails: details,
++    };
++    const collapsedPv = renderFrameWithHits({
++      session: { cid: 'root', cwd: '/repo', pane: null, title: null, model: 'M', agentState: null, confirmPending: false, contextUsedTokens: 100, contextWindowSize: 1000, contextPercent: 10, statusTs: T0 },
++      summary: sum, followLabel: 'latest', lang: 'en', cacheTtlSeconds: 300,
++      agents: [agent], tab: 'agents', mouse: true,
++      preview: { type: 'agent', cid: 'sub-1', expandedSteps: [], scroll: 0, wrap: true },
++    }, 60, 24, T0 + 2000);
++    const stepRow = collapsedPv.lines.findIndex((l) => stripAnsi(l).includes('▸') && stripAnsi(l).includes('read_file'));
++    assert.ok(stepRow > 0);
++    assert.deepEqual(hitAt(collapsedPv.hits, 10, stepRow), { type: 'step', id: stepId });
++
++    const expandedPv = renderFrameWithHits({
++      session: { cid: 'root', cwd: '/repo', pane: null, title: null, model: 'M', agentState: null, confirmPending: false, contextUsedTokens: 100, contextWindowSize: 1000, contextPercent: 10, statusTs: T0 },
++      summary: sum, followLabel: 'latest', lang: 'en', cacheTtlSeconds: 300,
++      agents: [agent], tab: 'agents', mouse: true,
++      preview: { type: 'agent', cid: 'sub-1', expandedSteps: [stepId], scroll: 0, wrap: true },
++    }, 60, 28, T0 + 2000);
++    const expPlain = expandedPv.lines.map(stripAnsi).join('\n');
++    assert.match(expPlain, /▾.*read_file/);
++    assert.match(expPlain, /export function renderFrame/);
++    assert.match(stripAnsi(expandedPv.lines.at(-1)), /\[e\] collapse/);
++  } finally {
++    await rm(dir, { recursive: true, force: true });
++  }
 +});

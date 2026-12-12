@@ -27,10 +27,10 @@ Keep your `agy` conversation clean while watching real-time speed, context, cach
 ## Features
 
 - **Live 3-Tab Sidebar (`agyx` / `agy-side`)**
-  - **Overview** — live state timer, model, context bar, 5h/7d quota (active pool highlighted), session cache hit rate, `tok/s` sparkline, `gen / tool / idle` time split, and recent steps.
-  - **Files & Diff** — agent-touched files + repo changes with git status (`M`/`A`/`?`/`D`) and `+/-` stats; click any file for a colorized inline diff or source view.
-  - **Subagents** — live subagent tracker with calls, tokens, `tok/s`, full task prompt, and **complete untruncated return replies**.
-- **8-Col Live Rail** — collapse without quitting (`prefix + b`, `c`, or click `»`) into an 8-column live strip showing status, timer, `⚡tok/s`, `ctx%`, `cache%`, `5h`/`7d` quota, and active subagent count `🤖`.
+  - **Overview** — live state timer, model, context bar, session cache hit rate, 5h/7d quota (active pool highlighted), `tok/s` sparkline, `gen / tool / idle` time split, running subagents & background tasks, and recent steps.
+  - **Files & Diff** — agent-touched files + repo changes grouped by directory with git status (`M`/`A`/`?`/`D`) and `+/-` stats; click any file for a colorized inline diff or source view.
+  - **Subagents & Tasks** — live subagent & background task tracker; click a subagent for full task prompt, **complete untruncated return replies**, and **click-to-expand work steps** (tokens, thinking, tool args & outputs), or click a background task to inspect its live log.
+- **8-Col Live Rail** — collapse without quitting (`prefix + b`, `c`, or click `»`) into an 8-column live strip showing status, timer, `⚡tok/s`, `ctx%`, `cache%`, `5h`/`7d` quota, and active subagents/tasks (`🤖`/`◷`).
 - **Full Mouse & Hover Support** — click tabs, files, subagents, and footer buttons; scroll with wheel; right-click to go back; instant visual hover highlights on buttons, tabs, and rows.
 - **Adaptive Compact HUD** — main `agy` status line automatically slims down to model / context / mode while the sidebar is expanded, and restores when collapsed.
 - **Title, Alerts & `fast-io`** — dynamic terminal tab titles, bell/tmux/webhook alerts on long turns or confirmations, plus bundled `fast-io` rules for faster tool calls.
@@ -70,7 +70,8 @@ agy-side
 | **`1` / `2` / `3`** · **`Tab`** · Click tab | Switch `Overview` / `Files` / `Agents` |
 | **`c`** · Click `»` / `«` | Toggle 8-col Live Rail |
 | **`j` / `k`** · **`↑` / `↓`** · Wheel | Move selection / scroll preview |
-| **`Enter`** · Click row | Open file diff / subagent reply & timeline |
+| **`Enter`** · Click row | Open file diff / subagent detail / background task log |
+| **`e`** · Click step `▸`/`▾` | Expand or collapse subagent step details |
 | **`d`** / **`w`** · Click footer button | Toggle diff/source · toggle line wrap |
 | **`Esc`** · Right-click · Click `←` | Back |
 | **`r`** / **`q`** | Refresh session / quit sidebar |
