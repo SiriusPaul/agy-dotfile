@@ -816,10 +816,10 @@ index f1fe608..52e6378 100644
      codePoint <= 0x115F || // Hangul Jamo
      codePoint === 0x2329 ||
 diff --git a/src/stdin.ts b/src/stdin.ts
-index 52f51ed..c1a688b 100644
+index 52f51ed..c3b6687 100644
 --- a/src/stdin.ts
 +++ b/src/stdin.ts
-@@ -195,6 +195,95 @@ export function getBufferedPercent(stdin: StdinData): number {
+@@ -195,6 +195,106 @@ export function getBufferedPercent(stdin: StdinData): number {
    return Math.min(100, Math.round(((totalTokens + buffer) / size) * 100));
  }
  
@@ -894,11 +894,22 @@ index 52f51ed..c1a688b 100644
 +  }
 +
 +  const nativePercent = getNativePercent(stdin);
++  const totalTokens = getTotalTokens(stdin);
 +  if (nativePercent !== null && nativeSize > 0) {
-+    return Math.min(100, Math.max(0, Math.round(((nativePercent * nativeSize) / effectiveSize) * 10) / 10));
++    const scaled = (nativePercent * nativeSize) / effectiveSize;
++    if (totalTokens > 0) {
++      // Newer Antigravity versions compute `used_percentage` against an internal
++      // compaction threshold (~512k) rather than `context_window_size` (1M).
++      // Scaling it again would double-count (~50% -> ~99.7%); fall back to
++      // `totalTokens / effectiveSize` whenever scaling diverges from token ratio.
++      const tokenPct = (totalTokens / effectiveSize) * 100;
++      if (Math.abs(scaled - tokenPct) > Math.abs(nativePercent - tokenPct)) {
++        return Math.min(100, Math.max(0, Math.round(tokenPct * 10) / 10));
++      }
++    }
++    return Math.min(100, Math.max(0, Math.round(scaled * 10) / 10));
 +  }
 +
-+  const totalTokens = getTotalTokens(stdin);
 +  if (!buffered) {
 +    return Math.min(100, Math.max(0, Math.round((totalTokens / effectiveSize) * 1000) / 10));
 +  }
@@ -1715,7 +1726,7 @@ index 9662dbf..0e3f35d 100644
 +  }
 +});
 diff --git a/tests/antigravity-render.test.js b/tests/antigravity-render.test.js
-index 32662d4..616a75b 100644
+index 32662d4..1e97bf4 100644
 --- a/tests/antigravity-render.test.js
 +++ b/tests/antigravity-render.test.js
 @@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
@@ -1726,7 +1737,7 @@ index 32662d4..616a75b 100644
  import { renderEnvironmentLine, renderIdentityLine, renderProjectLine, renderUsageLine } from '../dist/render/lines/index.js';
  import { renderSessionLine } from '../dist/render/session-line.js';
  import { getUsageFromStdin } from '../dist/stdin.js';
-@@ -176,3 +177,164 @@ test('compact layout labels native non-git VCS correctly', () => {
+@@ -176,3 +177,176 @@ test('compact layout labels native non-git VCS correctly', () => {
    assert.match(line, /jj:\(main\*\)/);
    assert.doesNotMatch(line, /git:\(main\*\)/);
  });
@@ -1791,6 +1802,18 @@ index 32662d4..616a75b 100644
 +  }, { contextWindowCap: 512000, contextValue: 'both' });
 +  const claudeLine = stripAnsi(renderIdentityLine(claudeCtx));
 +  assert.match(claudeLine, /25% \(50k\/200k\)/);
++
++  // When Antigravity's native used_percentage is already computed against an internal ~512k
++  // compaction threshold while context_window_size is 1M, do not double-scale to ~99.7%.
++  const alreadyScaledCtx = context({
++    context_window: {
++      context_window_size: 1048576,
++      used_percentage: 48.6970703125,
++      current_usage: { input_tokens: 20000, cache_read_input_tokens: 236603 },
++    },
++  }, { contextWindowCap: 512000, contextValue: 'both' });
++  const alreadyScaledLine = stripAnsi(renderIdentityLine(alreadyScaledCtx));
++  assert.match(alreadyScaledLine, /50\.1% \(257k\/512k\)/);
 +});
 +
 +test('identity line formats long native decimal percentages cleanly to 1 decimal place', () => {
