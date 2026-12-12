@@ -92,7 +92,7 @@ index 6e507f6..73d2f09 100644
    };
    return removeUndefined(normalized) as StdinData;
 diff --git a/src/config.ts b/src/config.ts
-index a11c780..4df964a 100644
+index a11c780..52c7be8 100644
 --- a/src/config.ts
 +++ b/src/config.ts
 @@ -129,6 +129,9 @@ export interface HudConfig {
@@ -105,11 +105,12 @@ index a11c780..4df964a 100644
      showSessionTokens: boolean;
      showOutputStyle: boolean;
      showSessionStartDate: boolean;
-@@ -147,9 +150,19 @@ export interface HudConfig {
+@@ -147,9 +150,20 @@ export interface HudConfig {
      customLine: string;
      timeFormat: TimeFormatMode;
    };
 +  notify: NotifyConfig;
++  sidebar: { compactHud: boolean };
    colors: HudColorOverrides;
  }
  
@@ -125,7 +126,7 @@ index a11c780..4df964a 100644
  export const DEFAULT_CONFIG: HudConfig = {
    configVersion: 2,
    language: 'en',
-@@ -207,6 +220,9 @@ export const DEFAULT_CONFIG: HudConfig = {
+@@ -207,6 +221,9 @@ export const DEFAULT_CONFIG: HudConfig = {
      showMemoryUsage: false,
      showPromptCache: false,
      promptCacheTtlSeconds: 300,
@@ -135,7 +136,7 @@ index a11c780..4df964a 100644
      showSessionTokens: false,
      showOutputStyle: false,
      showSessionStartDate: false,
-@@ -225,6 +241,14 @@ export const DEFAULT_CONFIG: HudConfig = {
+@@ -225,6 +242,17 @@ export const DEFAULT_CONFIG: HudConfig = {
      customLine: '',
      timeFormat: 'relative',
    },
@@ -147,10 +148,13 @@ index a11c780..4df964a 100644
 +    onConfirmPending: true,
 +    command: '',
 +  },
++  sidebar: {
++    compactHud: true,
++  },
    colors: {
      context: 'green',
      usage: 'brightBlue',
-@@ -452,6 +476,13 @@ function validateDurationSeconds(value: unknown, fallback: number): number {
+@@ -452,6 +480,13 @@ function validateDurationSeconds(value: unknown, fallback: number): number {
    return Math.floor(value);
  }
  
@@ -164,7 +168,7 @@ index a11c780..4df964a 100644
  function validateOptionalPath(value: unknown): string {
    return typeof value === 'string' ? value.trim() : '';
  }
-@@ -627,6 +658,13 @@ export function mergeConfig(userConfig: Partial<HudConfig>): HudConfig {
+@@ -627,6 +662,13 @@ export function mergeConfig(userConfig: Partial<HudConfig>): HudConfig {
        migrated.display?.promptCacheTtlSeconds,
        DEFAULT_CONFIG.display.promptCacheTtlSeconds,
      ),
@@ -178,7 +182,7 @@ index a11c780..4df964a 100644
      showSessionTokens: typeof migrated.display?.showSessionTokens === 'boolean'
        ? migrated.display.showSessionTokens
        : DEFAULT_CONFIG.display.showSessionTokens,
-@@ -670,6 +708,20 @@ export function mergeConfig(userConfig: Partial<HudConfig>): HudConfig {
+@@ -670,6 +712,25 @@ export function mergeConfig(userConfig: Partial<HudConfig>): HudConfig {
        : DEFAULT_CONFIG.display.timeFormat,
    };
  
@@ -196,14 +200,20 @@ index a11c780..4df964a 100644
 +    command: typeof rawNotify?.command === 'string' ? rawNotify.command.trim() : DEFAULT_CONFIG.notify.command,
 +  };
 +
++  const rawSidebar = (migrated as Record<string, unknown>).sidebar as { compactHud?: unknown } | undefined;
++  const sidebar = {
++    compactHud: typeof rawSidebar?.compactHud === 'boolean' ? rawSidebar.compactHud : DEFAULT_CONFIG.sidebar.compactHud,
++  };
++
    const colors = {
      context: validateColorValue(migrated.colors?.context)
        ? migrated.colors.context
-@@ -723,6 +775,7 @@ export function mergeConfig(userConfig: Partial<HudConfig>): HudConfig {
+@@ -723,6 +784,8 @@ export function mergeConfig(userConfig: Partial<HudConfig>): HudConfig {
      elementOrder,
      gitStatus,
      display,
 +    notify,
++    sidebar,
      colors,
    };
  }
@@ -244,10 +254,10 @@ index d7a3702..e0b403a 100644
    "format.tok": "令牌",
    "format.tokPerSec": "tok/s",
 diff --git a/src/index.ts b/src/index.ts
-index 8452b1e..2a411f3 100644
+index 8452b1e..e9e6e74 100644
 --- a/src/index.ts
 +++ b/src/index.ts
-@@ -12,6 +12,10 @@ import { resolveEffortLevel } from "./effort.js";
+@@ -12,6 +12,11 @@ import { resolveEffortLevel } from "./effort.js";
  import { applyContextWindowFallback } from "./context-cache.js";
  import { getUsageFromExternalSnapshot } from "./external-usage.js";
  import { setLanguage, t } from "./i18n/index.js";
@@ -255,32 +265,48 @@ index 8452b1e..2a411f3 100644
 +import { loadTelemetrySummary } from "./telemetry.js";
 +import { recordStatusSnapshot } from "./session-status.js";
 +import { notifyConfirmPending } from "./notify.js";
++import { isSidebarExpanded, compactConfigForSidebar } from "./side-state.js";
  import type { RenderContext } from "./types.js";
  
  export { getUsageFromExternalSnapshot } from "./external-usage.js";
-@@ -33,6 +37,9 @@ export type MainDeps = {
+@@ -33,6 +38,10 @@ export type MainDeps = {
    getMemoryUsage: typeof getMemoryUsage;
    applyContextWindowFallback: typeof applyContextWindowFallback;
    render: typeof render;
 +  loadTelemetrySummary: typeof loadTelemetrySummary;
 +  recordStatusSnapshot: typeof recordStatusSnapshot;
 +  notifyConfirmPending: typeof notifyConfirmPending;
++  isSidebarExpanded: typeof isSidebarExpanded;
    now: () => number;
    log: (...args: unknown[]) => void;
  };
-@@ -53,6 +60,9 @@ export async function main(overrides: Partial<MainDeps> = {}): Promise<void> {
+@@ -53,6 +62,10 @@ export async function main(overrides: Partial<MainDeps> = {}): Promise<void> {
      getMemoryUsage,
      applyContextWindowFallback,
      render,
 +    loadTelemetrySummary,
 +    recordStatusSnapshot,
 +    notifyConfirmPending,
++    isSidebarExpanded,
      now: () => Date.now(),
      log: console.log,
      ...overrides,
-@@ -75,7 +85,10 @@ export async function main(overrides: Partial<MainDeps> = {}): Promise<void> {
+@@ -73,9 +86,22 @@ export async function main(overrides: Partial<MainDeps> = {}): Promise<void> {
+       return;
+     }
  
-     const config = await deps.loadConfig();
+-    const config = await deps.loadConfig();
++    let config = await deps.loadConfig();
++    // Sidebar expanded: quota / speed / cache live there; keep the status line lean.
++    if (config.sidebar?.compactHud !== false) {
++      try {
++        if (deps.isSidebarExpanded(stdin.conversation_id ?? stdin.session_id)) {
++          config = compactConfigForSidebar(config);
++        }
++      } catch {
++        // keep full layout
++      }
++    }
      setLanguage(config.language);
 -    const transcriptPath = stdin.transcript_path ?? "";
 +    const transcriptPath = resolveAntigravityTranscriptPath(
@@ -290,7 +316,7 @@ index 8452b1e..2a411f3 100644
      const transcript: RenderContext['transcript'] = needsTranscript(config)
        ? await deps.parseTranscript(transcriptPath)
        : { tools: [], agents: [], todos: [], skills: [], mcpServers: [] };
-@@ -130,6 +143,27 @@ export async function main(overrides: Partial<MainDeps> = {}): Promise<void> {
+@@ -130,6 +156,27 @@ export async function main(overrides: Partial<MainDeps> = {}): Promise<void> {
          ? await deps.getMemoryUsage()
          : null;
  
@@ -318,7 +344,7 @@ index 8452b1e..2a411f3 100644
      const ctx: RenderContext = {
        stdin,
        transcript,
-@@ -147,6 +181,7 @@ export async function main(overrides: Partial<MainDeps> = {}): Promise<void> {
+@@ -147,6 +194,7 @@ export async function main(overrides: Partial<MainDeps> = {}): Promise<void> {
        claudeCodeVersion,
        effortLevel: effortInfo?.level,
        effortSymbol: effortInfo?.symbol,
@@ -326,7 +352,7 @@ index 8452b1e..2a411f3 100644
      };
  
      deps.render(ctx);
-@@ -167,6 +202,7 @@ function needsTranscript(config: RenderContext['config']): boolean {
+@@ -167,6 +215,7 @@ function needsTranscript(config: RenderContext['config']): boolean {
      || display.showDuration
      || display.showCost
      || display.showPromptCache
@@ -2634,16 +2660,19 @@ index 962e916..2de5b1a 100644
  test('renderSessionLine hides session name by default', () => {
 diff --git a/bin/agy-side b/bin/agy-side
 new file mode 100755
-index 0000000..6c54061
+index 0000000..0ae42af
 --- /dev/null
 +++ b/bin/agy-side
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,56 @@
 +#!/bin/sh
-+# agy-side: open the agy-hud live sidebar for the agy session in this pane/dir.
-+#   inside tmux : splits the current pane (right side, AGY_SIDE_WIDTH cols, default 52)
-+#   elsewhere   : runs the sidebar in this terminal, following agy in $PWD
-+#                 (VS Code: split the terminal, then run `agy-side`)
-+#   --here      : always run in the current terminal
++# agy-side: open / toggle the agy-hud live sidebar for an agy session.
++#   agy-side                 inside tmux: split the current pane (right, AGY_SIDE_WIDTH cols, default 52)
++#                            elsewhere  : run in this terminal, following agy in $PWD (VS Code: split first)
++#   agy-side --here          always run in the current terminal
++#   agy-side --toggle [-t P] tmux: open a sidebar for pane P (default: current), or collapse/expand it
++#   agy-side --collapsed     start collapsed (narrow rail)
++#   agy-side --no-mouse      disable mouse support (AGY_SIDE_MOUSE=0)
++# In the sidebar: c collapse/expand · q quit · 1/2/3 tabs · click / wheel
 +self=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
 +HUD_DIR=$(cd "$(dirname "$self")/.." && pwd)
 +NODE=${AGY_HUD_NODE:-$(command -v node 2>/dev/null)}
@@ -2653,27 +2682,60 @@ index 0000000..6c54061
 +[ -f "$WATCH" ] || { echo "agy-side: missing $WATCH (run npm run build in $HUD_DIR)" >&2; exit 1; }
 +q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 +
-+case "${1:-}" in
-+  -h|--help) sed -n '2,7p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
-+  --here) shift; exec "$NODE" "$WATCH" --cwd "$PWD" "$@" ;;
-+esac
++mode=open; here=0; target=""; extra=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    -h|--help) sed -n '2,10p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
++    --here) here=1 ;;
++    --toggle) mode=toggle ;;
++    -t) shift; target="${1:-}" ;;
++    *) extra="$extra $(q "$1")" ;;
++  esac
++  shift
++done
 +
-+if [ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ]; then
-+  extra=""; for a in "$@"; do extra="$extra $(q "$a")"; done
-+  exec tmux split-window -h -d -l "$WIDTH" -t "$TMUX_PANE" \
-+    "$(q "$NODE") $(q "$WATCH") --pane $(q "$TMUX_PANE") --cwd $(q "$PWD")$extra"
++open_split() { # $1 = agy pane, $2 = cwd
++  tmux split-window -h -d -l "$WIDTH" -t "$1" \
++    "AGY_SIDE_WIDTH=$WIDTH $(q "$NODE") $(q "$WATCH") --pane $(q "$1") --cwd $(q "$2")$extra"
++}
++
++if [ "$mode" = toggle ]; then
++  [ -n "${TMUX:-}" ] || command -v tmux >/dev/null 2>&1 || { echo "agy-side --toggle needs tmux" >&2; exit 1; }
++  [ -n "$target" ] || target="${TMUX_PANE:-}"
++  [ -n "$target" ] || { echo "agy-side --toggle: no target pane (-t)" >&2; exit 1; }
++  # Toggling from inside the sidebar itself targets the agy pane it follows.
++  for_pane=$(tmux display-message -p -t "$target" '#{@agy_side_for}' 2>/dev/null)
++  [ -n "$for_pane" ] && target="$for_pane"
++  pid=$(tmux list-panes -a -F '#{@agy_side_for} #{@agy_side_pid}' 2>/dev/null | awk -v t="$target" '$1==t && $2!="" {print $2; exit}')
++  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
++    exec kill -USR2 "$pid"
++  fi
++  cwd=$(tmux display-message -p -t "$target" '#{pane_current_path}' 2>/dev/null)
++  open_split "$target" "${cwd:-$PWD}"
++  exit $?
 +fi
-+exec "$NODE" "$WATCH" --cwd "$PWD" "$@"
++
++if [ "$here" = 0 ] && [ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ]; then
++  open_split "$TMUX_PANE" "$PWD"
++  exit $?
++fi
++eval "exec $(q "$NODE") $(q "$WATCH") --cwd $(q "$PWD")$extra"
 diff --git a/bin/agyx b/bin/agyx
 new file mode 100755
-index 0000000..ed2c336
+index 0000000..928099a
 --- /dev/null
 +++ b/bin/agyx
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,45 @@
 +#!/bin/sh
-+# agyx: run agy with the agy-hud live sidebar. All arguments go to agy.
-+#   inside tmux : opens the sidebar on the right and closes it when agy exits
-+#   elsewhere   : runs agy; split the terminal and run `agy-side` for the sidebar
++# agyx: run agy with the agy-hud live sidebar. Every agy flag is passed through
++# unchanged (e.g. agyx --dangerously-skip-permissions -c --model ...).
++# Sidebar-only flags (consumed here, not passed to agy):
++#   --side-collapsed   start with the sidebar collapsed (narrow rail)
++#   --side-width N     sidebar width in columns (default AGY_SIDE_WIDTH or 52)
++#   --side-no-mouse    disable mouse in the sidebar
++#   --no-side          run plain agy
++# Inside tmux the sidebar opens on the right and closes when agy exits;
++# elsewhere split the terminal and run `agy-side`.
 +self=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
 +HUD_DIR=$(cd "$(dirname "$self")/.." && pwd)
 +NODE=${AGY_HUD_NODE:-$(command -v node 2>/dev/null)}
@@ -2682,15 +2744,30 @@ index 0000000..ed2c336
 +AGY=${AGY_BIN:-agy}
 +q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 +
-+if [ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ] && [ -n "$NODE" ] && [ -f "$WATCH" ]; then
-+  side=$(tmux split-window -h -d -l "$WIDTH" -t "$TMUX_PANE" -P -F '#{pane_id}' \
-+    "$(q "$NODE") $(q "$WATCH") --pane $(q "$TMUX_PANE") --cwd $(q "$PWD")" 2>/dev/null)
++side=1; side_args=""; agy_args=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --side-collapsed) side_args="$side_args --collapsed" ;;
++    --side-no-mouse) side_args="$side_args --no-mouse" ;;
++    --side-width) shift; WIDTH="${1:-$WIDTH}" ;;
++    --side-width=*) WIDTH="${1#--side-width=}" ;;
++    --no-side) side=0 ;;
++    --side-help) sed -n '2,11p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
++    *) agy_args="$agy_args $(q "$1")" ;;
++  esac
++  shift
++done
++eval "set -- $agy_args"
++
++if [ "$side" = 1 ] && [ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ] && [ -n "$NODE" ] && [ -f "$WATCH" ]; then
++  pane=$(tmux split-window -h -d -l "$WIDTH" -t "$TMUX_PANE" -P -F '#{pane_id}' \
++    "AGY_SIDE_WIDTH=$WIDTH $(q "$NODE") $(q "$WATCH") --pane $(q "$TMUX_PANE") --cwd $(q "$PWD")$side_args" 2>/dev/null)
 +  "$AGY" "$@"
 +  status=$?
-+  [ -n "$side" ] && tmux kill-pane -t "$side" 2>/dev/null
++  [ -n "$pane" ] && tmux kill-pane -t "$pane" 2>/dev/null
 +  exit $status
 +fi
-+if [ -z "${TMUX:-}" ]; then
++if [ "$side" = 1 ] && [ -z "${TMUX:-}" ]; then
 +  echo "agyx: not in tmux; for a sidebar split this terminal and run: agy-side" >&2
 +fi
 +exec "$AGY" "$@"
@@ -3346,6 +3423,117 @@ index 0000000..9de4ec3
 +    // best effort
 +  }
 +  return previous;
++}
+diff --git a/src/side-state.ts b/src/side-state.ts
+new file mode 100644
+index 0000000..297183c
+--- /dev/null
++++ b/src/side-state.ts
+@@ -0,0 +1,105 @@
++/**
++ * Sidebar <-> status line coordination.
++ *
++ * The sidebar (`agy-hud watch`) writes `<dataDir>/side/<conversationId>.json`
++ * while it runs. When the sidebar is expanded the status line switches to a
++ * compact layout (model, context, mode) because quota / speed / cache are
++ * already visible in the sidebar.
++ */
++import * as fs from 'node:fs';
++import * as path from 'node:path';
++import type { HudConfig } from './config.js';
++import { getTelemetryDataDir } from './telemetry.js';
++
++export interface SideState {
++  cid: string;
++  pane: string | null;
++  pid: number;
++  state: 'expanded' | 'collapsed';
++  ts: number;
++}
++
++const CID_RE = /^[A-Za-z0-9_-]{1,128}$/;
++
++export function getSideStatePath(cid: string, homeDir?: string): string {
++  return path.join(getTelemetryDataDir(homeDir), 'side', `${cid}.json`);
++}
++
++export function writeSideState(state: SideState): void {
++  if (!CID_RE.test(state.cid)) return;
++  try {
++    const file = getSideStatePath(state.cid);
++    fs.mkdirSync(path.dirname(file), { recursive: true });
++    const tmp = `${file}.${process.pid}.tmp`;
++    fs.writeFileSync(tmp, JSON.stringify(state), 'utf8');
++    fs.renameSync(tmp, file);
++  } catch {
++    // best effort
++  }
++}
++
++export function removeSideState(cid: string, pid: number = process.pid): void {
++  if (!CID_RE.test(cid)) return;
++  try {
++    const file = getSideStatePath(cid);
++    const current = readSideState(cid);
++    if (!current || current.pid === pid) fs.rmSync(file, { force: true });
++  } catch {
++    // ignore
++  }
++}
++
++export function readSideState(cid: string): SideState | null {
++  if (!CID_RE.test(cid)) return null;
++  try {
++    const parsed = JSON.parse(fs.readFileSync(getSideStatePath(cid), 'utf8')) as SideState;
++    return parsed && typeof parsed.pid === 'number' ? parsed : null;
++  } catch {
++    return null;
++  }
++}
++
++export function isPidAlive(pid: number): boolean {
++  if (!Number.isInteger(pid) || pid <= 1) return false;
++  try {
++    process.kill(pid, 0);
++    return true;
++  } catch (error) {
++    return (error as NodeJS.ErrnoException)?.code === 'EPERM';
++  }
++}
++
++export function isSidebarExpanded(cid: string | null | undefined, alive: (pid: number) => boolean = isPidAlive): boolean {
++  if (!cid) return false;
++  const state = readSideState(cid);
++  return !!state && state.state === 'expanded' && alive(state.pid);
++}
++
++/** Status line layout while the sidebar is expanded: model, context and mode only. */
++export function compactConfigForSidebar(config: HudConfig): HudConfig {
++  return {
++    ...config,
++    gitStatus: { ...config.gitStatus, enabled: false },
++    display: {
++      ...config.display,
++      showProject: false,
++      showAddedDirs: false,
++      showUsage: false,
++      showPromptCache: false,
++      showCacheHitRate: false,
++      showTurnSpeed: false,
++      showSpeed: false,
++      showCost: false,
++      showDuration: false,
++      showSessionTokens: false,
++      showTools: false,
++      showAgents: false,
++      showTodos: false,
++      showConfigCounts: false,
++      showMemoryUsage: false,
++      showSessionName: false,
++      showTokenBreakdown: false,
++      customLine: '',
++    },
++  };
 +}
 diff --git a/src/telemetry.ts b/src/telemetry.ts
 new file mode 100644
@@ -4603,10 +4791,10 @@ index 0000000..e7bcddb
 +}
 diff --git a/src/watch/index.ts b/src/watch/index.ts
 new file mode 100644
-index 0000000..5068035
+index 0000000..f7a00cc
 --- /dev/null
 +++ b/src/watch/index.ts
-@@ -0,0 +1,430 @@
+@@ -0,0 +1,614 @@
 +#!/usr/bin/env node
 +/**
 + * agy-hud watch: a live, interactive sidebar for agy.
@@ -4617,7 +4805,10 @@ index 0000000..5068035
 + *
 + * Keys: 1/2/3 or Tab switch tabs · j/k ↑/↓ move/scroll · Enter open ·
 + *       Esc/h/← back · d diff/file · w wrap · space/b page · g/G top/bottom ·
-+ *       r refresh · q quit
++ *       c collapse/expand · r refresh · q quit
++ * Mouse: click tabs/rows/buttons · wheel scroll · right-click back
++ *        (--no-mouse or AGY_SIDE_MOUSE=0 to disable; Shift+drag selects text)
++ * Signals: SIGUSR2 toggles collapse (used by `agy-side --toggle`).
 + */
 +import * as fs from 'node:fs';
 +import { execFileSync } from 'node:child_process';
@@ -4633,7 +4824,22 @@ index 0000000..5068035
 +  type FollowOptions,
 +  type SessionCandidate,
 +} from './follow.js';
-+import { renderFrame, type FileRow, type QuotaRow, type WatchModel, type WatchPreview, type WatchSession, type WatchTab } from './render.js';
++import {
++  renderFrame,
++  renderFrameWithHits,
++  hitAt,
++  RAIL_MAX_WIDTH,
++  type FileRow,
++  type Hit,
++  type HitAction,
++  type QuotaRow,
++  type WatchModel,
++  type WatchPreview,
++  type WatchSession,
++  type WatchTab,
++} from './render.js';
++import { parseInput, mouseIntent, MOUSE_ON, MOUSE_OFF } from './input.js';
++import { writeSideState, removeSideState } from '../side-state.js';
 +import { GitTracker, findRepoRoot } from './git.js';
 +import * as path from 'node:path';
 +import { AgentTracker, type AgentView } from './agents.js';
@@ -4646,12 +4852,24 @@ index 0000000..5068035
 +  width: number | null;
 +  height: number | null;
 +  tab: WatchTab;
++  mouse: boolean;
++  collapsed: boolean;
 +}
 +
 +const TABS: WatchTab[] = ['overview', 'files', 'agents'];
++const RAIL_WIDTH = 8;
++const DEFAULT_EXPANDED_WIDTH = 52;
 +
-+export function parseWatchArgs(argv: string[]): WatchArgs {
-+  const args: WatchArgs = { interval: 1000, once: false, width: null, height: null, tab: 'overview' };
++export function parseWatchArgs(argv: string[], env: NodeJS.ProcessEnv = process.env): WatchArgs {
++  const args: WatchArgs = {
++    interval: 1000,
++    once: false,
++    width: null,
++    height: null,
++    tab: 'overview',
++    mouse: env.AGY_SIDE_MOUSE !== '0',
++    collapsed: env.AGY_SIDE_START === 'collapsed',
++  };
 +  for (let i = 0; i < argv.length; i += 1) {
 +    const a = argv[i];
 +    const next = () => argv[++i];
@@ -4662,6 +4880,9 @@ index 0000000..5068035
 +    else if (a === '--once') args.once = true;
 +    else if (a === '--width') args.width = Number(next()) || null;
 +    else if (a === '--height') args.height = Number(next()) || null;
++    else if (a === '--no-mouse') args.mouse = false;
++    else if (a === '--mouse') args.mouse = true;
++    else if (a === '--collapsed') args.collapsed = true;
 +    else if (a === '--tab') {
 +      const t = next() as WatchTab;
 +      if (TABS.includes(t)) args.tab = t;
@@ -4772,6 +4993,15 @@ index 0000000..5068035
 +  }
 +}
 +
++function tmux(args: string[]): boolean {
++  try {
++    execFileSync('tmux', args, { timeout: 1000, stdio: ['ignore', 'ignore', 'ignore'] });
++    return true;
++  } catch {
++    return false;
++  }
++}
++
 +export async function runWatch(argv: string[] = process.argv.slice(2)): Promise<void> {
 +  const args = parseWatchArgs(argv);
 +  const config = await loadConfig();
@@ -4786,12 +5016,22 @@ index 0000000..5068035
 +  let agents: AgentView[] = [];
 +  let files: FileRow[] = [];
 +
-+  const ui: { tab: WatchTab; selected: Record<WatchTab, number>; preview: WatchPreview | null; fileMode: 'diff' | 'file'; previewFile: string | null } = {
++  const ui: {
++    tab: WatchTab;
++    selected: Record<WatchTab, number>;
++    preview: WatchPreview | null;
++    fileMode: 'diff' | 'file';
++    previewFile: string | null;
++    collapsed: boolean;
++    expandedWidth: number;
++  } = {
 +    tab: args.tab,
 +    selected: { overview: 0, files: 0, agents: 0 },
 +    preview: null,
 +    fileMode: 'diff',
 +    previewFile: null,
++    collapsed: args.collapsed,
++    expandedWidth: Number(process.env.AGY_SIDE_WIDTH) > RAIL_MAX_WIDTH ? Number(process.env.AGY_SIDE_WIDTH) : DEFAULT_EXPANDED_WIDTH,
 +  };
 +
 +  let draw: () => void = () => {};
@@ -4872,6 +5112,8 @@ index 0000000..5068035
 +      agents,
 +      quota: buildQuotaRows(current?.status ?? null, now),
 +      preview: ui.preview,
++      collapsed: ui.collapsed,
++      mouse: args.mouse && !args.once,
 +    };
 +  };
 +
@@ -4886,11 +5128,17 @@ index 0000000..5068035
 +  }
 +
 +  const out = process.stdout;
++  const ownPane = process.env.TMUX && process.env.TMUX_PANE ? process.env.TMUX_PANE : null;
 +  out.write('\x1b[?1049h\x1b[?25l');
++  if (args.mouse) out.write(MOUSE_ON);
 +  let closed = false;
++  let sideKey = '';
++  let sideCid: string | null = null;
 +  const cleanup = () => {
 +    if (closed) return;
 +    closed = true;
++    if (sideCid) removeSideState(sideCid);
++    if (args.mouse) out.write(MOUSE_OFF);
 +    out.write('\x1b[?25h\x1b[?1049l');
 +    if (process.stdin.isTTY) {
 +      try { process.stdin.setRawMode(false); } catch { /* ignore */ }
@@ -4905,10 +5153,56 @@ index 0000000..5068035
 +  process.on('SIGHUP', () => quit(0));
 +  process.on('exit', cleanup);
 +
++  if (ownPane) {
++    // Let `agy-side --toggle` find this sidebar from the agy pane.
++    tmux(['set-option', '-p', '-t', ownPane, '@agy_side', '1']);
++    tmux(['set-option', '-p', '-t', ownPane, '@agy_side_pid', String(process.pid)]);
++    if (args.pane) tmux(['set-option', '-p', '-t', ownPane, '@agy_side_for', args.pane]);
++  }
++
++  /** Publish expanded/collapsed for the status line (compact HUD while expanded). */
++  const syncSideState = (force = false) => {
++    const cid = current?.cid ?? null;
++    const expanded = !ui.collapsed && (out.columns || 0) > RAIL_MAX_WIDTH;
++    const key = `${cid}:${expanded}`;
++    if (!force && key === sideKey) return;
++    sideKey = key;
++    if (sideCid && sideCid !== cid) removeSideState(sideCid);
++    sideCid = cid;
++    if (cid) {
++      writeSideState({ cid, pane: args.pane ?? null, pid: process.pid, state: expanded ? 'expanded' : 'collapsed', ts: Date.now() });
++    }
++  };
++
++  const setCollapsed = (value: boolean) => {
++    if (ui.collapsed === value) return;
++    if (value && (out.columns || 0) > RAIL_MAX_WIDTH) ui.expandedWidth = out.columns;
++    ui.collapsed = value;
++    syncSideState(true); // before resizing: the resize makes agy re-run the status line
++    if (ownPane) {
++      tmux(['resize-pane', '-t', ownPane, '-x', String(value ? RAIL_WIDTH : ui.expandedWidth)]);
++      tmux(['set-option', '-p', '-t', ownPane, '@agy_side_width', String(ui.expandedWidth)]);
++    }
++    draw();
++  };
++  process.on('SIGUSR2', () => setCollapsed(!ui.collapsed));
++
 +  const pageRows = () => Math.max(1, (out.rows || 30) - 6);
 +  const listCount = () => (ui.tab === 'files' ? files.length : ui.tab === 'agents' ? agents.length : 0);
 +
 +  const handleKey = (key: string) => {
++    if (ui.collapsed) {
++      switch (key) {
++        case 'q': case '\x03': quit(0); break;
++        case 'c': case '\r': case '\n': case 'l': case '\x1b[D': setCollapsed(false); break;
++        default: break;
++      }
++      return;
++    }
++    if (key === 'c') {
++      setCollapsed(true);
++      return;
++    }
 +    if (ui.preview) {
 +      const p = ui.preview;
 +      switch (key) {
@@ -4965,14 +5259,74 @@ index 0000000..5068035
 +    draw();
 +  };
 +
++  let lastHits: Hit[] = [];
++  const openFileRow = (index: number) => {
++    const row = files[index];
++    if (!row) return;
++    ui.tab = 'files';
++    ui.selected.files = index;
++    ui.fileMode = 'diff';
++    openFile(row.path);
++  };
++  const applyHit = (action: HitAction) => {
++    switch (action.type) {
++      case 'tab': ui.tab = action.tab; ui.preview = null; ui.previewFile = null; break;
++      case 'file': openFileRow(action.index); break;
++      case 'agent': {
++        const a = agents[action.index];
++        if (a) {
++          ui.tab = 'agents';
++          ui.selected.agents = action.index;
++          ui.preview = { type: 'agent', cid: a.cid, scroll: 0, wrap: true };
++        }
++        break;
++      }
++      case 'openPath': {
++        const index = files.findIndex((f) => f.path === action.path);
++        if (index >= 0) openFileRow(index);
++        else {
++          ui.tab = 'files';
++          ui.fileMode = 'diff';
++          openFile(action.path);
++        }
++        break;
++      }
++      case 'back': ui.preview = null; ui.previewFile = null; break;
++      case 'toggle': handleKey(action.what === 'diff' ? 'd' : 'w'); return;
++      case 'collapse': setCollapsed(true); return;
++      case 'expand': setCollapsed(false); return;
++      default: break;
++    }
++    draw();
++  };
++  const handleMouse = (ev: { button: number; x: number; y: number; press: boolean }) => {
++    const intent = mouseIntent(ev);
++    if (!intent) return;
++    if (intent === 'wheelUp' || intent === 'wheelDown') {
++      if (ui.collapsed) return;
++      const dir = intent === 'wheelUp' ? -1 : 1;
++      if (ui.preview) ui.preview.scroll = Math.max(0, ui.preview.scroll + dir * 3);
++      else if (ui.tab !== 'overview') ui.selected[ui.tab] = Math.max(0, Math.min(listCount() - 1, ui.selected[ui.tab] + dir));
++      draw();
++      return;
++    }
++    if (intent === 'right') {
++      if (ui.preview) handleKey('\x1b');
++      return;
++    }
++    if (intent !== 'left') return;
++    const action = hitAt(lastHits, ev.x - 1, ev.y - 1);
++    if (action) applyHit(action);
++  };
++
 +  if (process.stdin.isTTY) {
 +    process.stdin.setRawMode(true);
 +    process.stdin.resume();
 +    process.stdin.on('data', (buf: Buffer) => {
-+      const data = buf.toString();
-+      // Split bursts into individual keys (escape sequences stay together).
-+      const keys = data.match(/\x1b\[[0-9;]*[A-Za-z~]|\x1b|[\s\S]/g) ?? [];
-+      for (const key of keys) handleKey(key);
++      for (const ev of parseInput(buf.toString())) {
++        if (ev.kind === 'mouse') handleMouse(ev);
++        else handleKey(ev.key);
++      }
 +    });
 +  }
 +
@@ -4989,9 +5343,13 @@ index 0000000..5068035
 +      }
 +      let frame: string[];
 +      try {
-+        frame = renderFrame(buildModel(now), out.columns || 52, out.rows || 30, now);
++        const result = renderFrameWithHits(buildModel(now), out.columns || 52, out.rows || 30, now);
++        frame = result.lines;
++        lastHits = result.hits;
++        syncSideState();
 +      } catch (error) {
 +        frame = [`agy-hud watch error: ${error instanceof Error ? error.message : String(error)}`];
++        lastHits = [];
 +      }
 +      out.write(`\x1b[H${frame.map((l) => `${l}\x1b[K`).join('\n')}\x1b[J`);
 +    } finally {
@@ -5019,6 +5377,20 @@ index 0000000..5068035
 +  out.on('resize', () => draw());
 +  draw();
 +  setInterval(draw, args.interval);
++
++  if (ownPane) {
++    if (ui.collapsed) {
++      tmux(['resize-pane', '-t', ownPane, '-x', String(RAIL_WIDTH)]);
++    } else if (args.pane) {
++      // The split happened before this process published its state; nudge the
++      // agy pane width once so agy re-runs the status line (compact HUD).
++      const cols = out.columns || ui.expandedWidth;
++      setTimeout(() => {
++        tmux(['resize-pane', '-t', ownPane, '-x', String(cols + 1)]);
++        setTimeout(() => tmux(['resize-pane', '-t', ownPane, '-x', String(cols)]), 400);
++      }, 300);
++    }
++  }
 +}
 +
 +const scriptPath = fileURLToPath(import.meta.url);
@@ -5036,6 +5408,50 @@ index 0000000..5068035
 +    console.error('agy-hud watch:', error instanceof Error ? error.message : error);
 +    process.exit(1);
 +  });
++}
+diff --git a/src/watch/input.ts b/src/watch/input.ts
+new file mode 100644
+index 0000000..f3c2f11
+--- /dev/null
++++ b/src/watch/input.ts
+@@ -0,0 +1,38 @@
++/** Raw terminal input parsing for the sidebar: keys and SGR mouse events. */
++
++export type InputEvent =
++  | { kind: 'key'; key: string }
++  | { kind: 'mouse'; button: number; x: number; y: number; press: boolean };
++
++// eslint-disable-next-line no-control-regex
++const TOKEN_RE = /\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[[0-9;]*[A-Za-z~]|\x1b|[\s\S]/g;
++// eslint-disable-next-line no-control-regex
++const MOUSE_RE = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/;
++
++export const MOUSE_ON = '\x1b[?1000h\x1b[?1006h';
++export const MOUSE_OFF = '\x1b[?1006l\x1b[?1000l';
++
++export function parseInput(data: string): InputEvent[] {
++  const tokens = data.match(TOKEN_RE) ?? [];
++  return tokens.map((token) => {
++    const m = MOUSE_RE.exec(token);
++    if (!m) return { kind: 'key', key: token };
++    return { kind: 'mouse', button: Number(m[1]), x: Number(m[2]), y: Number(m[3]), press: m[4] === 'M' };
++  });
++}
++
++export type MouseIntent = 'left' | 'right' | 'middle' | 'wheelUp' | 'wheelDown' | null;
++
++/** Classify an SGR mouse event; drags/motion and releases yield null. */
++export function mouseIntent(ev: { button: number; press: boolean }): MouseIntent {
++  if (!ev.press) return null;
++  const b = ev.button;
++  if (b & 32) return null; // motion while a button is held
++  if (b & 64) return (b & 1) ? 'wheelDown' : 'wheelUp';
++  switch (b & 3) {
++    case 0: return 'left';
++    case 1: return 'middle';
++    case 2: return 'right';
++    default: return null;
++  }
 +}
 diff --git a/src/watch/preview.ts b/src/watch/preview.ts
 new file mode 100644
@@ -5159,10 +5575,10 @@ index 0000000..4f81b84
 +}
 diff --git a/src/watch/render.ts b/src/watch/render.ts
 new file mode 100644
-index 0000000..88fbc1e
+index 0000000..c15f171
 --- /dev/null
 +++ b/src/watch/render.ts
-@@ -0,0 +1,697 @@
+@@ -0,0 +1,859 @@
 +/**
 + * Pure frame renderer for the live sidebar (`agy-hud watch`).
 + *
@@ -5232,7 +5648,39 @@ index 0000000..88fbc1e
 +  agents?: AgentView[];
 +  quota?: QuotaRow[];
 +  preview?: WatchPreview | null;
++  collapsed?: boolean;
++  mouse?: boolean;
 +}
++
++export type HitAction =
++  | { type: 'tab'; tab: WatchTab }
++  | { type: 'file'; index: number }
++  | { type: 'agent'; index: number }
++  | { type: 'openPath'; path: string }
++  | { type: 'back' }
++  | { type: 'toggle'; what: 'diff' | 'wrap' }
++  | { type: 'collapse' }
++  | { type: 'expand' };
++
++/** Clickable region: 0-based row, [x0, x1) columns in frame coordinates. */
++export interface Hit {
++  row: number;
++  x0: number;
++  x1: number;
++  action: HitAction;
++}
++
++export interface FrameResult {
++  lines: string[];
++  hits: Hit[];
++  rail: boolean;
++}
++
++/** Width below which the sidebar automatically uses the narrow rail layout. */
++export const RAIL_MAX_WIDTH = 15;
++
++interface Span { x0: number; x1: number; action: HitAction }
++type Out = (line: string, hit?: HitAction | Span[]) => void;
 +
 +const ESC = '\x1b[';
 +const RESET = `${ESC}0m`;
@@ -5549,8 +5997,8 @@ index 0000000..88fbc1e
 +  now: number;
 +}
 +
-+function tabBar(ctx: Ctx): string {
-+  const { model, T } = ctx;
++function tabBar(ctx: Ctx): { text: string; spans: Span[] } {
++  const { model, T, IW } = ctx;
 +  const tab = model.tab ?? 'overview';
 +  const files = model.files?.length ?? 0;
 +  const agents = model.agents ?? [];
@@ -5560,10 +6008,27 @@ index 0000000..88fbc1e
 +    ['files', `2 ${T.files}${files ? ` ${files}` : ''}`],
 +    ['agents', `3 ${T.agents}${agents.length ? ` ${running ? `${running}/` : ''}${agents.length}` : ''}`],
 +  ];
-+  return items.map(([id, label]) => (id === tab ? c.inv(c.bold(` ${label} `)) : c.dim(` ${label} `))).join(c.dim('│'));
++  const spans: Span[] = [];
++  let x = 0;
++  const parts = items.map(([id, label], i) => {
++    const seg = ` ${label} `;
++    const w = displayWidth(seg);
++    spans.push({ x0: x, x1: x + w, action: { type: 'tab', tab: id } });
++    x += w + (i < items.length - 1 ? 1 : 0);
++    return id === tab ? c.inv(c.bold(seg)) : c.dim(seg);
++  });
++  let text = parts.join(c.dim('│'));
++  // Collapse button at the far right.
++  const btn = ' » ';
++  const pad = IW - x - displayWidth(btn);
++  if (pad >= 1) {
++    text += ' '.repeat(pad) + c.bold(btn);
++    spans.push({ x0: IW - displayWidth(btn), x1: IW, action: { type: 'collapse' } });
++  }
++  return { text, spans };
 +}
 +
-+function activityLine(ctx: Ctx, out: (s: string) => void): void {
++function activityLine(ctx: Ctx, out: Out): void {
 +  const { model, T, now, IW } = ctx;
 +  const s = model.summary;
 +  const session = model.session as WatchSession;
@@ -5620,7 +6085,7 @@ index 0000000..88fbc1e
 +  });
 +}
 +
-+function overview(ctx: Ctx, out: (s: string) => void, remaining: () => number): void {
++function overview(ctx: Ctx, out: Out, remaining: () => number): void {
 +  const { model, T, IW, now } = ctx;
 +  const s = model.summary;
 +  const session = model.session as WatchSession;
@@ -5683,7 +6148,7 @@ index 0000000..88fbc1e
 +    const text = running > 0
 +      ? `${c.yellow(`${running} ${T.running}`)}${c.dim(` · ${agents.length - running} ${T.done}`)}`
 +      : c.dim(`${agents.length} ${T.done}`);
-+    out(`${label(T.agents)}${text}`);
++    out(`${label(T.agents)}${text}`, { type: 'tab', tab: 'agents' });
 +  }
 +
 +  // Compact activity: just the last few steps.
@@ -5693,16 +6158,19 @@ index 0000000..88fbc1e
 +  const activityRows = Math.min(MAX_ACTIVITY_ROWS, recent.length, Math.max(0, remaining() - fileBudget - 1));
 +  if (activityRows > 0) {
 +    out(section(T.activity, IW));
-+    for (const item of recent.slice(0, activityRows)) out(timelineRow(item, IW, session.cwd));
++    for (const item of recent.slice(0, activityRows)) {
++      const detail = item.kind === 'tool' && item.detail && path.isAbsolute(item.detail) ? item.detail : null;
++      out(timelineRow(item, IW, session.cwd), detail ? { type: 'openPath', path: detail } : undefined);
++    }
 +  }
 +  const fileRows = Math.min(files.length, Math.max(0, remaining() - 1));
 +  if (fileRows > 0) {
-+    out(section(`${T.files} (${files.length})`, IW));
-+    for (const row of files.slice(0, fileRows)) {
++    out(section(`${T.files} (${files.length})`, IW), { type: 'tab', tab: 'files' });
++    files.slice(0, fileRows).forEach((row, index) => {
 +      const stats = fileStats(row);
 +      const name = truncateLeft(row.display ?? relPath(row.path, session.cwd), Math.max(4, IW - displayWidth(stats) - 4));
-+      out(spread(`${statusBadge(row.status)} ${row.touched ? name : c.dim(name)}`, stats, IW));
-+    }
++      out(spread(`${statusBadge(row.status)} ${row.touched ? name : c.dim(name)}`, stats, IW), { type: 'file', index });
++    });
 +  }
 +}
 +
@@ -5710,7 +6178,7 @@ index 0000000..88fbc1e
 +  return c.inv(padRight(text.replace(ANSI_RE, ''), width));
 +}
 +
-+function fileList(ctx: Ctx, out: (s: string) => void, rows: number): void {
++function fileList(ctx: Ctx, out: Out, rows: number): void {
 +  const { model, T, IW } = ctx;
 +  const files = model.files ?? [];
 +  const session = model.session as WatchSession;
@@ -5731,12 +6199,12 @@ index 0000000..88fbc1e
 +    const stats = fileStats(row);
 +    const name = truncateLeft(row.display ?? relPath(row.path, session.cwd), Math.max(4, IW - displayWidth(stats) - 4));
 +    const line = spread(`${statusBadge(row.status)} ${row.touched ? name : c.dim(name)}`, stats, IW);
-+    out(i === sel ? selectedRow(line, IW) : line);
++    out(i === sel ? selectedRow(line, IW) : line, { type: 'file', index: i });
 +    used += 1;
 +  }
 +}
 +
-+function agentList(ctx: Ctx, out: (s: string) => void, rows: number): void {
++function agentList(ctx: Ctx, out: Out, rows: number): void {
 +  const { model, T, IW, now } = ctx;
 +  const agents = model.agents ?? [];
 +  if (agents.length === 0) {
@@ -5761,9 +6229,10 @@ index 0000000..88fbc1e
 +    const stats: string[] = [`${a.summary.invocationCount + a.summary.turn.tools} ${T.calls}`];
 +    if (a.summary.turn.outputTokens) stats.push(`${formatTokens(a.summary.turn.outputTokens)} ${T.out}`);
 +    if (a.summary.avgTps !== null) stats.push(`${formatTps(a.summary.avgTps)} tok/s`);
-+    out(i === sel ? selectedRow(head, IW) : head);
-+    out(prompt);
-+    out(`  ${c.dim(stats.join(' · '))}`);
++    const hit: HitAction = { type: 'agent', index: i };
++    out(i === sel ? selectedRow(head, IW) : head, hit);
++    out(prompt, hit);
++    out(`  ${c.dim(stats.join(' · '))}`, hit);
 +  }
 +}
 +
@@ -5795,19 +6264,100 @@ index 0000000..88fbc1e
 +}
 +
 +// ---------------------------------------------------------------------------
++// Rail (collapsed / very narrow sidebar)
++// ---------------------------------------------------------------------------
++
++function railContent(ctx: Ctx): string[] {
++  const { model, now } = ctx;
++  const s = model.summary;
++  const session = model.session;
++  const rows: string[] = [c.bold('«')];
++  if (!session) {
++    rows.push(c.dim('…'));
++    return rows;
++  }
++  const act = s?.activity;
++  const since = act?.since ?? null;
++  const short = (ms: number) => formatElapsed(ms).replace(/(\d+)([hm])(\d+)[ms]$/, '$1$2$3');
++  if (session.confirmPending && act?.kind !== 'idle') rows.push(c.red('❓'));
++  else rows.push(act ? activityIcon(act.kind) : c.dim('·'));
++  if (since !== null) {
++    const t = short(now - since);
++    rows.push(act?.kind === 'generating' ? c.yellow(t) : act?.kind === 'tool' ? c.cyan(t) : c.dim(t));
++  }
++  if (s && (s.lastTps !== null || s.avgTps !== null)) {
++    rows.push('');
++    rows.push(c.magenta(`⚡${formatTps(s.lastTps ?? s.avgTps ?? 0)}`));
++  }
++  const cap = model.contextWindowCap ?? null;
++  const nativeSize = session.contextWindowSize ?? null;
++  const ctxSize = cap && (!nativeSize || cap < nativeSize) ? cap : nativeSize;
++  const ctxUsed = session.contextUsedTokens ?? s?.contextTokens ?? null;
++  if (ctxUsed !== null && ctxSize) {
++    const pct = (ctxUsed / ctxSize) * 100;
++    const color = pct >= 85 ? c.red : pct >= 70 ? c.yellow : c.green;
++    rows.push('');
++    rows.push(c.dim('ctx'));
++    rows.push(color(`${Math.round(pct)}%`));
++  }
++  const quota = (model.quota ?? []).filter((q) => q.current);
++  for (const window of ['5h', '7d']) {
++    const q = quota.find((r) => r.window === window);
++    if (!q) continue;
++    rows.push(c.dim(window));
++    rows.push(quotaColor(q.remaining)(`${Math.round(q.remaining)}%`));
++  }
++  const running = (model.agents ?? []).filter((a) => a.summary.activity.kind !== 'idle').length;
++  if (running > 0) {
++    rows.push('');
++    rows.push(c.yellow(`🤖${running}`));
++  }
++  return rows;
++}
++
++export function renderRail(model: WatchModel, width: number, height: number, now: number = Date.now()): FrameResult {
++  const W = Math.max(3, width);
++  const H = Math.max(1, height);
++  const IW = Math.max(1, W - 1);
++  const ctx: Ctx = { model, T: TEXT[model.lang], IW, now };
++  const content = railContent(ctx);
++  const lines = content.slice(0, H).map((l) => ` ${truncateToWidth(l, IW)}`);
++  while (lines.length < H) lines.push('');
++  const hits: Hit[] = lines.map((_, row) => ({ row, x0: 0, x1: W, action: { type: 'expand' } }));
++  return { lines, hits, rail: true };
++}
++
++// ---------------------------------------------------------------------------
 +// Frame
 +// ---------------------------------------------------------------------------
 +
 +export function renderFrame(model: WatchModel, width: number, height: number, now: number = Date.now()): string[] {
++  return renderFrameWithHits(model, width, height, now).lines;
++}
++
++export function renderFrameWithHits(model: WatchModel, width: number, height: number, now: number = Date.now()): FrameResult {
++  if (model.collapsed || width <= RAIL_MAX_WIDTH) return renderRail(model, width, height, now);
 +  const W = Math.max(24, width);
 +  const H = Math.max(8, height);
 +  const IW = Math.max(10, W - LEFT_MARGIN - RIGHT_MARGIN);
 +  const T = TEXT[model.lang];
 +  const pad = ' '.repeat(LEFT_MARGIN);
 +  const lines: string[] = [];
++  const hits: Hit[] = [];
 +  const footerRows = 1;
-+  const out = (line: string) => {
-+    if (lines.length < H - footerRows) lines.push(pad + truncateToWidth(line, IW));
++  const addHits = (row: number, hit?: HitAction | Span[]) => {
++    if (!hit) return;
++    if (Array.isArray(hit)) {
++      for (const span of hit) hits.push({ row, x0: span.x0 + LEFT_MARGIN, x1: span.x1 + LEFT_MARGIN, action: span.action });
++    } else {
++      hits.push({ row, x0: 0, x1: W, action: hit });
++    }
++  };
++  const out: Out = (line, hit) => {
++    if (lines.length < H - footerRows) {
++      addHits(lines.length, hit);
++      lines.push(pad + truncateToWidth(line, IW));
++    }
 +  };
 +  const ctx: Ctx = { model, T, IW, now };
 +
@@ -5817,22 +6367,24 @@ index 0000000..88fbc1e
 +    out(c.dim(T.hint));
 +    while (lines.length < H - footerRows) lines.push('');
 +    lines.push(pad + truncateToWidth(c.dim(`${model.followLabel} · q`), IW));
-+    return lines;
++    return { lines, hits, rail: false };
 +  }
 +
 +  const session = model.session;
 +  const tab = model.tab ?? 'overview';
 +  const remaining = () => H - footerRows - lines.length;
 +
-+  out(tabBar(ctx));
++  const bar = tabBar(ctx);
++  out(bar.text, bar.spans);
 +  const project = session.cwd ? path.basename(session.cwd) || session.cwd : session.cid.slice(0, 8);
 +  out(`${c.bold(project)}${session.title ? c.dim(` · ${session.title}`) : ''}`);
 +
 +  let keys: string = T.keysOverview;
++  let footerSpans: Span[] = [];
 +  if (model.preview) {
 +    const pv = previewLines(ctx);
 +    out(c.dim('─'.repeat(IW)));
-+    out(c.cyan(truncateLeft(pv.title, IW)));
++    out(`${c.bold('←')} ${c.cyan(truncateLeft(pv.title, IW - 2))}`, { type: 'back' });
 +    const rows = Math.max(1, remaining());
 +    const maxScroll = Math.max(0, pv.lines.length - rows);
 +    const scroll = Math.max(0, Math.min(model.preview.scroll, maxScroll));
@@ -5840,7 +6392,23 @@ index 0000000..88fbc1e
 +    const clip = model.preview.wrap || model.preview.type === 'agent' ? truncateToWidth : clipToWidth;
 +    for (const l of pv.lines.slice(scroll, scroll + rows)) lines.push(pad + clip(l, IW));
 +    const pos = pv.lines.length > rows ? ` ${scroll + 1}-${Math.min(pv.lines.length, scroll + rows)}/${pv.lines.length}` : '';
-+    keys = `${pv.keys}${pos}`;
++    if (model.mouse && model.preview.type === 'file') {
++      // Clickable buttons instead of a key hint.
++      const buttons: Array<[string, HitAction]> = [
++        ['[d] diff/file', { type: 'toggle', what: 'diff' }],
++        ['[w] wrap', { type: 'toggle', what: 'wrap' }],
++        ['[esc] back', { type: 'back' }],
++      ];
++      let x = 0;
++      footerSpans = buttons.map(([label, action]) => {
++        const span = { x0: x, x1: x + displayWidth(label), action };
++        x += displayWidth(label) + 2;
++        return span;
++      });
++      keys = `${buttons.map(([label]) => label).join('  ')}${pos}`;
++    } else {
++      keys = `${pv.keys}${pos}`;
++    }
 +  } else {
 +    activityLine(ctx, out);
 +    out(c.dim('─'.repeat(IW)));
@@ -5857,15 +6425,25 @@ index 0000000..88fbc1e
 +
 +  while (lines.length < H - footerRows) lines.push('');
 +  lines.length = H - footerRows;
++  addHits(lines.length, footerSpans);
 +  lines.push(pad + c.dim(truncateToWidth(spread(keys, model.followLabel, IW), IW)));
-+  return lines;
++  return { lines, hits, rail: false };
++}
++
++/** Find the click target for a 0-based (x, y) cell. */
++export function hitAt(hits: Hit[], x: number, y: number): HitAction | null {
++  for (let i = hits.length - 1; i >= 0; i -= 1) {
++    const h = hits[i];
++    if (h.row === y && x >= h.x0 && x < h.x1) return h.action;
++  }
++  return null;
 +}
 diff --git a/tests/telemetry.test.js b/tests/telemetry.test.js
 new file mode 100644
-index 0000000..ffcc609
+index 0000000..889296a
 --- /dev/null
 +++ b/tests/telemetry.test.js
-@@ -0,0 +1,469 @@
+@@ -0,0 +1,584 @@
 +import { test } from 'node:test';
 +import assert from 'node:assert/strict';
 +import { mkdtemp, rm, writeFile, appendFile, readFile } from 'node:fs/promises';
@@ -6334,4 +6912,119 @@ index 0000000..ffcc609
 +  assert.equal(extractPrompt(JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>\nFix  the tests\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x' })), 'Fix the tests');
 +  assert.equal(extractPrompt(JSON.stringify({ type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=abc priority=HIGH content=Run `ls` and report.\n</SYSTEM_MESSAGE>' })), 'Run `ls` and report.');
 +  assert.equal(extractPrompt('not json'), null);
++});
++
++test('parseInput splits keys and SGR mouse events; mouseIntent classifies them', async () => {
++  const { parseInput, mouseIntent } = await import('../dist/watch/input.js');
++  const evs = parseInput('j\x1b[<0;5;1M\x1b[A\x1b[<64;10;8M\x1b[<2;1;1m\x1b');
++  assert.deepEqual(evs.map((e) => (e.kind === 'key' ? e.key : `${e.button}@${e.x},${e.y}${e.press ? 'M' : 'm'}`)), ['j', '0@5,1M', '\x1b[A', '64@10,8M', '2@1,1m', '\x1b']);
++  assert.equal(mouseIntent({ button: 0, press: true }), 'left');
++  assert.equal(mouseIntent({ button: 2, press: true }), 'right');
++  assert.equal(mouseIntent({ button: 64, press: true }), 'wheelUp');
++  assert.equal(mouseIntent({ button: 65, press: true }), 'wheelDown');
++  assert.equal(mouseIntent({ button: 32, press: true }), null); // drag
++  assert.equal(mouseIntent({ button: 0, press: false }), null); // release
++});
++
++test('renderFrameWithHits maps tabs, rows, back button and rail to click targets', async () => {
++  const { renderFrameWithHits, hitAt } = await import('../dist/watch/render.js');
++  const state = createTelemetryState();
++  ingestTranscriptLines(state, planner(1, T0, 400));
++  const summary = summarizeTelemetry(state, T0 + 1000);
++  const model = {
++    session: { cid: 'c', cwd: '/repo', pane: null, title: null, model: 'M', agentState: null, confirmPending: false, contextUsedTokens: 1000, contextWindowSize: 10000, contextPercent: 10, statusTs: T0 },
++    summary,
++    followLabel: 'latest',
++    lang: 'en',
++    cacheTtlSeconds: 300,
++    files: [
++      { path: '/repo/a.ts', display: 'a.ts', touched: true, status: 'M', added: 1, removed: 0 },
++      { path: '/repo/b.ts', display: 'b.ts', touched: true, status: 'M', added: 2, removed: 0 },
++    ],
++    agents: [],
++    mouse: true,
++  };
++  const r = renderFrameWithHits({ ...model, tab: 'files' }, 60, 20, T0 + 1000);
++  assert.equal(r.rail, false);
++  const tabRow = stripAnsi(r.lines[0]);
++  const filesX = tabRow.indexOf('2 Files');
++  assert.deepEqual(hitAt(r.hits, filesX, 0), { type: 'tab', tab: 'files' });
++  assert.deepEqual(hitAt(r.hits, tabRow.indexOf('1 Overview'), 0), { type: 'tab', tab: 'overview' });
++  assert.deepEqual(hitAt(r.hits, 57, 0), { type: 'collapse' });
++  const rowB = r.lines.findIndex((l) => stripAnsi(l).includes('b.ts'));
++  assert.deepEqual(hitAt(r.hits, 10, rowB), { type: 'file', index: 1 });
++  for (const h of r.hits) assert.ok(h.row >= 0 && h.row < 20 && h.x0 >= 0 && h.x1 <= 60 && h.x0 < h.x1);
++
++  const doc = { title: '/repo/a.ts', kind: 'diff', lines: ['+x'] };
++  const pv = renderFrameWithHits({ ...model, tab: 'files', preview: { type: 'file', doc, scroll: 0, wrap: false } }, 60, 20, T0 + 1000);
++  const backRow = pv.lines.findIndex((l) => stripAnsi(l).includes('← diff'));
++  assert.deepEqual(hitAt(pv.hits, 5, backRow), { type: 'back' });
++  const footer = stripAnsi(pv.lines.at(-1));
++  assert.deepEqual(hitAt(pv.hits, footer.indexOf('[w]'), 19), { type: 'toggle', what: 'wrap' });
++  assert.deepEqual(hitAt(pv.hits, footer.indexOf('[d]'), 19), { type: 'toggle', what: 'diff' });
++
++  for (const w of [6, 8, 12, 15]) {
++    const rail = renderFrameWithHits({ ...model, quota: [{ pool: 'Claude', window: '5h', remaining: 14, resetInSeconds: 60, current: true }] }, w, 20, T0 + 1000);
++    assert.equal(rail.rail, true);
++    for (const line of rail.lines) assert.ok(displayWidth(line) <= w, `rail ${w}: ${stripAnsi(line)}`);
++    assert.deepEqual(hitAt(rail.hits, 1, 3), { type: 'expand' });
++    assert.match(stripAnsi(rail.lines.join('\n')), /14%/);
++  }
++  assert.equal(renderFrameWithHits({ ...model, collapsed: true }, 60, 20, T0).rail, true);
++});
++
++test('side state drives the compact status line layout', async () => {
++  const dir = await mkdtemp(path.join(tmpdir(), 'agy-side-'));
++  const prev = process.env.AGY_HUD_DATA_DIR;
++  process.env.AGY_HUD_DATA_DIR = dir;
++  try {
++    const { writeSideState, isSidebarExpanded, removeSideState, compactConfigForSidebar } = await import('../dist/side-state.js');
++    const { mergeConfig } = await import('../dist/config.js');
++    assert.equal(isSidebarExpanded('cid-1'), false);
++    writeSideState({ cid: 'cid-1', pane: '%1', pid: process.pid, state: 'expanded', ts: Date.now() });
++    assert.equal(isSidebarExpanded('cid-1'), true);
++    assert.equal(isSidebarExpanded('cid-1', () => false), false, 'dead sidebar pid must not compact the HUD');
++    writeSideState({ cid: 'cid-1', pane: '%1', pid: process.pid, state: 'collapsed', ts: Date.now() });
++    assert.equal(isSidebarExpanded('cid-1'), false);
++    removeSideState('cid-1');
++    assert.equal(isSidebarExpanded('cid-1'), false);
++
++    const base = mergeConfig({ display: { showUsage: true, showCacheHitRate: true, showTurnSpeed: true, showPromptCache: true } });
++    assert.equal(base.sidebar.compactHud, true);
++    const compact = compactConfigForSidebar(base);
++    for (const key of ['showUsage', 'showCacheHitRate', 'showTurnSpeed', 'showPromptCache', 'showProject', 'showTokenBreakdown']) {
++      assert.equal(compact.display[key], false, key);
++    }
++    assert.equal(compact.display.showModel, base.display.showModel);
++    assert.equal(compact.display.showContextBar, base.display.showContextBar);
++    assert.equal(compact.display.showExecutionMode, base.display.showExecutionMode);
++    assert.equal(base.display.showUsage, true, 'original config untouched');
++  } finally {
++    if (prev === undefined) delete process.env.AGY_HUD_DATA_DIR; else process.env.AGY_HUD_DATA_DIR = prev;
++    await rm(dir, { recursive: true, force: true });
++  }
++});
++
++test('parseWatchArgs handles mouse/collapse flags and env', async () => {
++  const { parseWatchArgs } = await import('../dist/watch/index.js');
++  assert.equal(parseWatchArgs([], {}).mouse, true);
++  assert.equal(parseWatchArgs(['--no-mouse'], {}).mouse, false);
++  assert.equal(parseWatchArgs([], { AGY_SIDE_MOUSE: '0' }).mouse, false);
++  assert.equal(parseWatchArgs(['--collapsed'], {}).collapsed, true);
++  assert.equal(parseWatchArgs([], { AGY_SIDE_START: 'collapsed' }).collapsed, true);
++  assert.equal(parseWatchArgs(['--pane', '%3', '--tab', 'agents'], {}).tab, 'agents');
++});
++
++test('agyx forwards every agy flag and consumes only --side-* flags', async () => {
++  const dir = await mkdtemp(path.join(tmpdir(), 'agyx-'));
++  try {
++    const fake = path.join(dir, 'fakeagy');
++    await writeFile(fake, '#!/bin/sh\nfor a in "$@"; do printf "[%s]\\n" "$a"; done\n', { mode: 0o755 });
++    const env = { ...process.env, AGY_BIN: fake };
++    delete env.TMUX;
++    const res = spawnSync('sh', [path.join(HUD_DIR, 'bin', 'agyx'), '--dangerously-skip-permissions', '--side-width', '60', '-p', `it's "q" $HOME`, '--side-collapsed', '-c'], { env, encoding: 'utf8' });
++    assert.deepEqual(res.stdout.trim().split('\n'), ['[--dangerously-skip-permissions]', '[-p]', `[it's "q" $HOME]`, '[-c]']);
++  } finally {
++    await rm(dir, { recursive: true, force: true });
++  }
 +});

@@ -1,5 +1,6 @@
 {
   "agentMode": "plan",
+  "allowNonWorkspaceAccess": true,
   "altScreenMode": "always",
   "colorScheme": "winter pine",
   "model": "Claude Opus 5.5 (High)",

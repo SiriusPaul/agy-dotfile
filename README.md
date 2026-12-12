@@ -55,6 +55,10 @@ git push
   - **文件**：agent 改过的文件 + 当前仓库其他改动（git 状态与 +/- 行数）；`j/k` 选择，`⏎` 看 diff，`d` 切换 diff/原文，`w` 换行，`space`/`b` 翻页，`esc` 返回。
   - **子代理**：当前会话的 subagent 状态、任务、调用数/输出/速度；`⏎` 看完整任务与最近步骤。
 - `agy-side` / `agyx` 是软链到 `~/.local/bin` 的脚本，不是 alias；`install.sh` 会在 `~/.bashrc` 写入带标记的 `agy-dotfiles` 块，确保 `~/.local/bin` 在 PATH 里（可重复执行，不会重复写入）。块里有注释掉的 `alias agy='agyx'` 和 `AGY_SIDE_WIDTH`，取消注释后重跑安装也会保留。用 `AGY_SHELL_RC=~/.zshrc` 换成其他 rc 文件，或用 `AGY_SKIP_SHELL_RC=1` 跳过。
+- **收起 / 展开**（不退出）：侧栏里按 `c` 或点标签栏右侧的 `»`，会缩成约 8 列的状态条（状态、计时、tok/s、ctx%、5h/7d、子代理数，照常实时刷新）；按 `c`/`⏎` 或点状态条展开。tmux 里在 agy 那一格按 **`prefix + b`** 也能开关（`install.sh` 会在 `~/.tmux.conf` 写入带标记的块；`AGY_SKIP_TMUX_CONF=1` 可跳过）。VS Code 没法从程序里改分屏宽度，把分隔线拖到 15 列以内会自动变成状态条。`q` 才是真正退出。
+- **鼠标**：点标签切换，点文件看 diff，点子代理看详情，点 `←` / 右键返回，滚轮滚动；预览底部 `[d] [w] [esc]` 可点。开启鼠标后在侧栏里选文字要按住 Shift 拖；`--no-mouse` 或 `AGY_SIDE_MOUSE=0` 可关掉鼠标。
+- **侧栏展开时状态栏自动精简**：只显示模型、上下文、模式（额度、速度、缓存都在侧栏里）；收起或关闭侧栏后恢复。可以用 agy-hud `config.json` 的 `"sidebar": {"compactHud": false}` 关掉这个行为。
+- `agyx` 会把所有 agy 参数原样透传（例如 `agyx --dangerously-skip-permissions -c`），只消费 `--side-collapsed`、`--side-width N`、`--side-no-mouse`、`--no-side` 这几个侧栏专用参数。
 - VS Code：分屏终端后运行 `agy-side`，或在本地 `keybindings.json` 加一键分屏：
 
 ```json

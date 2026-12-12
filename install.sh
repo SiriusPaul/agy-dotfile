@@ -109,6 +109,32 @@ else
   case ":$PATH:" in *":$LOCAL_BIN:"*) ;; *) echo "Note: add $LOCAL_BIN to PATH to use agy-side / agyx." ;; esac
 fi
 
+# tmux: prefix+b opens the sidebar for the current pane, or collapses/expands it.
+TMUX_CONF="${AGY_TMUX_CONF:-$HOME/.tmux.conf}"
+TMUX_BIND_CMD="$LOCAL_BIN/agy-side --toggle -t '#{pane_id}'"
+if [ "${AGY_SKIP_TMUX_CONF:-0}" != "1" ] && command -v tmux >/dev/null 2>&1; then
+  echo "==> Updating $TMUX_CONF (agy-dotfiles block: prefix+b toggles the sidebar)..."
+  touch "$TMUX_CONF"
+  node - "$TMUX_CONF" "$TMUX_BIND_CMD" <<'NODEEOF'
+const fs = require('node:fs');
+const [confPath, cmd] = process.argv.slice(2);
+const block = [
+  '# >>> agy-dotfiles >>>',
+  '# Managed by agy-dotfiles/install.sh: prefix+b opens / collapses / expands the agy-hud sidebar.',
+  `bind-key b run-shell "${cmd}"`,
+  '# <<< agy-dotfiles <<<',
+].join('\n');
+const conf = fs.readFileSync(confPath, 'utf8');
+const re = /# >>> agy-dotfiles >>>[\s\S]*?# <<< agy-dotfiles <<<\n?/;
+const next = re.test(conf)
+  ? conf.replace(re, `${block}\n`)
+  : `${conf.replace(/\n*$/, '')}${conf.trim() ? '\n\n' : ''}${block}\n`;
+if (next !== conf) fs.writeFileSync(confPath, next);
+NODEEOF
+  # Apply to a running tmux server without re-sourcing the whole config.
+  tmux bind-key b run-shell "$TMUX_BIND_CMD" 2>/dev/null || true
+fi
+
 echo "==> Step B: Copying agy-hud config.json..."
 mkdir -p "$CONFIG_DIR/plugins/agy-hud"
 cp "$SCRIPT_DIR/agy-hud/config.json" "$CONFIG_DIR/plugins/agy-hud/config.json"
