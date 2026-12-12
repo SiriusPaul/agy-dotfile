@@ -92,28 +92,65 @@ index 6e507f6..73d2f09 100644
    };
    return removeUndefined(normalized) as StdinData;
 diff --git a/src/config.ts b/src/config.ts
-index a11c780..9bac6b9 100644
+index a11c780..4df964a 100644
 --- a/src/config.ts
 +++ b/src/config.ts
-@@ -129,6 +129,8 @@ export interface HudConfig {
+@@ -129,6 +129,9 @@ export interface HudConfig {
      showMemoryUsage: boolean;
      showPromptCache: boolean;
      promptCacheTtlSeconds: number;
 +    showCacheHitRate: boolean;
++    showTurnSpeed: boolean;
 +    contextWindowCap: number | null;
      showSessionTokens: boolean;
      showOutputStyle: boolean;
      showSessionStartDate: boolean;
-@@ -207,6 +209,8 @@ export const DEFAULT_CONFIG: HudConfig = {
+@@ -147,9 +150,19 @@ export interface HudConfig {
+     customLine: string;
+     timeFormat: TimeFormatMode;
+   };
++  notify: NotifyConfig;
+   colors: HudColorOverrides;
+ }
+ 
++export interface NotifyConfig {
++  enabled: boolean;
++  minTurnSeconds: number;
++  bell: boolean;
++  tmuxMessage: boolean;
++  onConfirmPending: boolean;
++  command: string;
++}
++
+ export const DEFAULT_CONFIG: HudConfig = {
+   configVersion: 2,
+   language: 'en',
+@@ -207,6 +220,9 @@ export const DEFAULT_CONFIG: HudConfig = {
      showMemoryUsage: false,
      showPromptCache: false,
      promptCacheTtlSeconds: 300,
 +    showCacheHitRate: false,
++    showTurnSpeed: false,
 +    contextWindowCap: null,
      showSessionTokens: false,
      showOutputStyle: false,
      showSessionStartDate: false,
-@@ -452,6 +456,13 @@ function validateDurationSeconds(value: unknown, fallback: number): number {
+@@ -225,6 +241,14 @@ export const DEFAULT_CONFIG: HudConfig = {
+     customLine: '',
+     timeFormat: 'relative',
+   },
++  notify: {
++    enabled: false,
++    minTurnSeconds: 30,
++    bell: true,
++    tmuxMessage: true,
++    onConfirmPending: true,
++    command: '',
++  },
+   colors: {
+     context: 'green',
+     usage: 'brightBlue',
+@@ -452,6 +476,13 @@ function validateDurationSeconds(value: unknown, fallback: number): number {
    return Math.floor(value);
  }
  
@@ -127,17 +164,49 @@ index a11c780..9bac6b9 100644
  function validateOptionalPath(value: unknown): string {
    return typeof value === 'string' ? value.trim() : '';
  }
-@@ -627,6 +638,10 @@ export function mergeConfig(userConfig: Partial<HudConfig>): HudConfig {
+@@ -627,6 +658,13 @@ export function mergeConfig(userConfig: Partial<HudConfig>): HudConfig {
        migrated.display?.promptCacheTtlSeconds,
        DEFAULT_CONFIG.display.promptCacheTtlSeconds,
      ),
 +    showCacheHitRate: typeof migrated.display?.showCacheHitRate === 'boolean'
 +      ? migrated.display.showCacheHitRate
 +      : DEFAULT_CONFIG.display.showCacheHitRate,
++    showTurnSpeed: typeof migrated.display?.showTurnSpeed === 'boolean'
++      ? migrated.display.showTurnSpeed
++      : DEFAULT_CONFIG.display.showTurnSpeed,
 +    contextWindowCap: validatePositiveTokenLimit(migrated.display?.contextWindowCap),
      showSessionTokens: typeof migrated.display?.showSessionTokens === 'boolean'
        ? migrated.display.showSessionTokens
        : DEFAULT_CONFIG.display.showSessionTokens,
+@@ -670,6 +708,20 @@ export function mergeConfig(userConfig: Partial<HudConfig>): HudConfig {
+       : DEFAULT_CONFIG.display.timeFormat,
+   };
+ 
++  const rawNotify = (migrated as Record<string, unknown>).notify as Partial<NotifyConfig> | undefined;
++  const notify: NotifyConfig = {
++    enabled: typeof rawNotify?.enabled === 'boolean' ? rawNotify.enabled : DEFAULT_CONFIG.notify.enabled,
++    minTurnSeconds: typeof rawNotify?.minTurnSeconds === 'number' && Number.isFinite(rawNotify.minTurnSeconds) && rawNotify.minTurnSeconds >= 0
++      ? Math.floor(rawNotify.minTurnSeconds)
++      : DEFAULT_CONFIG.notify.minTurnSeconds,
++    bell: typeof rawNotify?.bell === 'boolean' ? rawNotify.bell : DEFAULT_CONFIG.notify.bell,
++    tmuxMessage: typeof rawNotify?.tmuxMessage === 'boolean' ? rawNotify.tmuxMessage : DEFAULT_CONFIG.notify.tmuxMessage,
++    onConfirmPending: typeof rawNotify?.onConfirmPending === 'boolean'
++      ? rawNotify.onConfirmPending
++      : DEFAULT_CONFIG.notify.onConfirmPending,
++    command: typeof rawNotify?.command === 'string' ? rawNotify.command.trim() : DEFAULT_CONFIG.notify.command,
++  };
++
+   const colors = {
+     context: validateColorValue(migrated.colors?.context)
+       ? migrated.colors.context
+@@ -723,6 +775,7 @@ export function mergeConfig(userConfig: Partial<HudConfig>): HudConfig {
+     elementOrder,
+     gitStatus,
+     display,
++    notify,
+     colors,
+   };
+ }
 diff --git a/src/i18n/en.ts b/src/i18n/en.ts
 index 8a5080b..b7d0e1b 100644
 --- a/src/i18n/en.ts
@@ -175,18 +244,41 @@ index d7a3702..e0b403a 100644
    "format.tok": "令牌",
    "format.tokPerSec": "tok/s",
 diff --git a/src/index.ts b/src/index.ts
-index 8452b1e..8d5c5e4 100644
+index 8452b1e..2a411f3 100644
 --- a/src/index.ts
 +++ b/src/index.ts
-@@ -12,6 +12,7 @@ import { resolveEffortLevel } from "./effort.js";
+@@ -12,6 +12,10 @@ import { resolveEffortLevel } from "./effort.js";
  import { applyContextWindowFallback } from "./context-cache.js";
  import { getUsageFromExternalSnapshot } from "./external-usage.js";
  import { setLanguage, t } from "./i18n/index.js";
 +import { resolveAntigravityTranscriptPath } from "./antigravity-config-dir.js";
++import { loadTelemetrySummary } from "./telemetry.js";
++import { recordStatusSnapshot } from "./session-status.js";
++import { notifyConfirmPending } from "./notify.js";
  import type { RenderContext } from "./types.js";
  
  export { getUsageFromExternalSnapshot } from "./external-usage.js";
-@@ -75,7 +76,10 @@ export async function main(overrides: Partial<MainDeps> = {}): Promise<void> {
+@@ -33,6 +37,9 @@ export type MainDeps = {
+   getMemoryUsage: typeof getMemoryUsage;
+   applyContextWindowFallback: typeof applyContextWindowFallback;
+   render: typeof render;
++  loadTelemetrySummary: typeof loadTelemetrySummary;
++  recordStatusSnapshot: typeof recordStatusSnapshot;
++  notifyConfirmPending: typeof notifyConfirmPending;
+   now: () => number;
+   log: (...args: unknown[]) => void;
+ };
+@@ -53,6 +60,9 @@ export async function main(overrides: Partial<MainDeps> = {}): Promise<void> {
+     getMemoryUsage,
+     applyContextWindowFallback,
+     render,
++    loadTelemetrySummary,
++    recordStatusSnapshot,
++    notifyConfirmPending,
+     now: () => Date.now(),
+     log: console.log,
+     ...overrides,
+@@ -75,7 +85,10 @@ export async function main(overrides: Partial<MainDeps> = {}): Promise<void> {
  
      const config = await deps.loadConfig();
      setLanguage(config.language);
@@ -198,7 +290,43 @@ index 8452b1e..8d5c5e4 100644
      const transcript: RenderContext['transcript'] = needsTranscript(config)
        ? await deps.parseTranscript(transcriptPath)
        : { tools: [], agents: [], todos: [], skills: [], mcpServers: [] };
-@@ -167,6 +171,7 @@ function needsTranscript(config: RenderContext['config']): boolean {
+@@ -130,6 +143,27 @@ export async function main(overrides: Partial<MainDeps> = {}): Promise<void> {
+         ? await deps.getMemoryUsage()
+         : null;
+ 
++    // Side-channel for the live sidebar / notifications; never blocks rendering.
++    try {
++      const previousStatus = deps.recordStatusSnapshot(stdin, deps.now());
++      deps.notifyConfirmPending(config, stdin, previousStatus);
++    } catch {
++      // best effort
++    }
++
++    let telemetry: RenderContext["telemetry"] = null;
++    if (config.display.showTurnSpeed) {
++      try {
++        telemetry = deps.loadTelemetrySummary({
++          conversationId: stdin.conversation_id ?? stdin.session_id ?? null,
++          transcriptPath,
++          now: deps.now(),
++        });
++      } catch {
++        telemetry = null;
++      }
++    }
++
+     const ctx: RenderContext = {
+       stdin,
+       transcript,
+@@ -147,6 +181,7 @@ export async function main(overrides: Partial<MainDeps> = {}): Promise<void> {
+       claudeCodeVersion,
+       effortLevel: effortInfo?.level,
+       effortSymbol: effortInfo?.symbol,
++      telemetry,
+     };
+ 
+     deps.render(ctx);
+@@ -167,6 +202,7 @@ function needsTranscript(config: RenderContext['config']): boolean {
      || display.showDuration
      || display.showCost
      || display.showPromptCache
@@ -278,10 +406,10 @@ index 1ca7e19..4a54aed 100644
 +  return `${formatPercent(percent)}%`;
  }
 diff --git a/src/render/lines/index.ts b/src/render/lines/index.ts
-index 453f20e..4790c9c 100644
+index 453f20e..41b9963 100644
 --- a/src/render/lines/index.ts
 +++ b/src/render/lines/index.ts
-@@ -2,7 +2,7 @@ export { renderIdentityLine } from './identity.js';
+@@ -2,8 +2,9 @@ export { renderIdentityLine } from './identity.js';
  export { renderProjectLine, renderGitFilesLine } from './project.js';
  export { renderAddedDirsLine } from './added-dirs.js';
  export { renderEnvironmentLine } from './environment.js';
@@ -290,16 +418,19 @@ index 453f20e..4790c9c 100644
  export { renderUsageLine } from './usage.js';
  export { renderMemoryLine } from './memory.js';
  export { renderSessionTokensLine } from './session-tokens.js';
+ export { renderSessionTimeLine } from './session-time.js';
++export { renderTurnSpeed, formatTurnSpeed, formatTps } from './speed.js';
 diff --git a/src/render/lines/prompt-cache.ts b/src/render/lines/prompt-cache.ts
-index 219dc44..57cda69 100644
+index 219dc44..d9db67c 100644
 --- a/src/render/lines/prompt-cache.ts
 +++ b/src/render/lines/prompt-cache.ts
-@@ -1,7 +1,31 @@
+@@ -1,6 +1,31 @@
 -import type { RenderContext } from '../../types.js';
 +import type { RenderContext, SessionTokenUsage } from '../../types.js';
  import { getContextColor, RESET, label, warning as warningColor } from '../colors.js';
  import { t } from '../../i18n/index.js';
- 
++import { renderTurnSpeed } from './speed.js';
++
 +export interface CacheHitRate {
 +  percent: number;
 +  cacheReadTokens: number;
@@ -323,11 +454,10 @@ index 219dc44..57cda69 100644
 +  const percent = Math.min(100, Math.max(0, (cacheReadTokens / totalInputTokens) * 100));
 +  return { percent, cacheReadTokens, totalInputTokens };
 +}
-+
+ 
  function getPromptCacheWarningSeconds(ttlSeconds: number): number {
    return Math.min(ttlSeconds, Math.max(60, Math.floor(ttlSeconds / 5)));
- }
-@@ -22,6 +46,29 @@ function colorPromptCacheValue(
+@@ -22,6 +47,29 @@ function colorPromptCacheValue(
    return `${getContextColor(0, ctx.config?.colors)}${value}${RESET}`;
  }
  
@@ -357,7 +487,7 @@ index 219dc44..57cda69 100644
  export function formatPromptCacheCountdown(remainingMs: number): string {
    if (remainingMs <= 0) {
      return t('status.expired');
-@@ -39,31 +86,74 @@ export function formatPromptCacheCountdown(remainingMs: number): string {
+@@ -39,31 +87,79 @@ export function formatPromptCacheCountdown(remainingMs: number): string {
    return `${minutes}m ${seconds}s`;
  }
  
@@ -388,7 +518,7 @@ index 219dc44..57cda69 100644
  export function renderPromptCacheLine(ctx: RenderContext, now: number = Date.now()): string | null {
    const display = ctx.config?.display;
 -  if (!display?.showPromptCache) {
-+  if (!display?.showPromptCache && !display?.showCacheHitRate) {
++  if (!display?.showPromptCache && !display?.showCacheHitRate && !display?.showTurnSpeed) {
      return null;
    }
  
@@ -405,15 +535,8 @@ index 219dc44..57cda69 100644
 +      const ratioText = `(${formatCacheTokens(hit.cacheReadTokens)}/${formatCacheTokens(hit.totalInputTokens)})`;
 +      parts.push(`${colorCacheHitRate(hitText, hit.percent, ctx)} ${label(ratioText, ctx.config?.colors)}`);
 +    }
-   }
- 
--  const ttlSeconds = (
--    typeof display.promptCacheTtlSeconds === 'number'
--    && Number.isFinite(display.promptCacheTtlSeconds)
--    && display.promptCacheTtlSeconds > 0
--  )
--    ? Math.floor(display.promptCacheTtlSeconds)
--    : 300;
++  }
++
 +  if (display?.showPromptCache) {
 +    const lastEndedAt = ctx.transcript.lastTurnEndedAt ?? ctx.transcript.lastAssistantResponseAt;
 +    if (lastEndedAt && !Number.isNaN(lastEndedAt.getTime())) {
@@ -432,6 +555,22 @@ index 219dc44..57cda69 100644
 +        : remainingMs <= getPromptCacheWarningSeconds(ttlSeconds) * 1000
 +          ? 'warning'
 +          : 'active';
++
++      parts.push(colorPromptCacheValue(`⏱ ${formatPromptCacheElapsed(elapsedMs)}`, state, ctx));
++    }
+   }
+ 
+-  const ttlSeconds = (
+-    typeof display.promptCacheTtlSeconds === 'number'
+-    && Number.isFinite(display.promptCacheTtlSeconds)
+-    && display.promptCacheTtlSeconds > 0
+-  )
+-    ? Math.floor(display.promptCacheTtlSeconds)
+-    : 300;
++  const speed = renderTurnSpeed(ctx);
++  if (speed) {
++    parts.push(speed);
++  }
  
 -  const remainingMs = (lastAssistantResponseAt.getTime() + ttlSeconds * 1000) - now;
 -  const state = remainingMs <= 0
@@ -439,10 +578,6 @@ index 219dc44..57cda69 100644
 -    : remainingMs <= getPromptCacheWarningSeconds(ttlSeconds) * 1000
 -      ? 'warning'
 -      : 'active';
-+      parts.push(colorPromptCacheValue(`⏱ ${formatPromptCacheElapsed(elapsedMs)}`, state, ctx));
-+    }
-+  }
-+
 +  if (parts.length === 0) {
 +    return null;
 +  }
@@ -630,6 +765,30 @@ index 87ba7cd..bb9ade1 100644
  }
  
  function formatCompactWindowPart(
+diff --git a/src/render/width.ts b/src/render/width.ts
+index f1fe608..52e6378 100644
+--- a/src/render/width.ts
++++ b/src/render/width.ts
+@@ -10,7 +10,19 @@ export function isCjkAmbiguousWide(): boolean {
+   return isCjkLanguage();
+ }
+ 
++// Emoji in the BMP with East Asian Width = W (rendered as 2 cells by default),
++// e.g. ⚡ ⏳ ✅ ❓ ❌ used by the HUD and the sidebar.
++const WIDE_BMP_EMOJI = new Set<number>([
++  0x231A, 0x231B, 0x23E9, 0x23EA, 0x23EB, 0x23EC, 0x23F0, 0x23F3,
++  0x25FD, 0x25FE, 0x2614, 0x2615, 0x267F, 0x2693, 0x26A1, 0x26AA, 0x26AB,
++  0x26BD, 0x26BE, 0x26C4, 0x26C5, 0x26CE, 0x26D4, 0x26EA, 0x26F2, 0x26F3,
++  0x26F5, 0x26FA, 0x26FD, 0x2705, 0x270A, 0x270B, 0x2728, 0x274C, 0x274E,
++  0x2753, 0x2754, 0x2755, 0x2757, 0x2795, 0x2796, 0x2797, 0x27B0, 0x27BF,
++  0x2B1B, 0x2B1C, 0x2B50, 0x2B55,
++]);
++
+ export function isWideCodePoint(codePoint: number): boolean {
++  if (WIDE_BMP_EMOJI.has(codePoint)) return true;
+   return codePoint >= 0x1100 && (
+     codePoint <= 0x115F || // Hangul Jamo
+     codePoint === 0x2329 ||
 diff --git a/src/stdin.ts b/src/stdin.ts
 index 52f51ed..c1a688b 100644
 --- a/src/stdin.ts
@@ -1419,10 +1578,17 @@ index d26ab2a..c40bc9a 100644
    return typeof entry.created_at === 'string'
      || typeof entry.step_index === 'number'
 diff --git a/src/types.ts b/src/types.ts
-index ff1a26b..29fd4bf 100644
+index ff1a26b..81c7334 100644
 --- a/src/types.ts
 +++ b/src/types.ts
-@@ -28,6 +28,7 @@ export interface StdinData {
+@@ -1,5 +1,6 @@
+ import type { HudConfig } from './config.js';
+ import type { GitStatus } from './git.js';
++import type { TelemetrySummary } from './telemetry.js';
+ 
+ export interface StdinData {
+   session_id?: string;
+@@ -28,6 +29,7 @@ export interface StdinData {
      } | null;
      used_percentage?: number | null;
      remaining_percentage?: number | null;
@@ -1430,7 +1596,7 @@ index ff1a26b..29fd4bf 100644
    };
    cost?: {
      total_cost_usd?: number | null;
-@@ -43,6 +44,7 @@ export interface StdinData {
+@@ -43,6 +45,7 @@ export interface StdinData {
      remaining_fraction?: number | null;
      reset_time?: string | null;
      reset_in_seconds?: number | null;
@@ -1438,7 +1604,7 @@ index ff1a26b..29fd4bf 100644
    }> | null;
    agent_state?: string;
    vcs?: {
-@@ -171,6 +173,7 @@ export interface TranscriptData {
+@@ -171,6 +174,7 @@ export interface TranscriptData {
    sessionStart?: Date;
    sessionName?: string;
    lastAssistantResponseAt?: Date;
@@ -1446,6 +1612,12 @@ index ff1a26b..29fd4bf 100644
    sessionTokens?: SessionTokenUsage;
    lastCompactBoundaryAt?: Date;
    lastCompactPostTokens?: number;
+@@ -193,4 +197,5 @@ export interface RenderContext {
+   claudeCodeVersion?: string;
+   effortLevel?: string;
+   effortSymbol?: string;
++  telemetry?: TelemetrySummary | null;
+ }
 diff --git a/tests/antigravity-paths.test.js b/tests/antigravity-paths.test.js
 index 9662dbf..0e3f35d 100644
 --- a/tests/antigravity-paths.test.js
@@ -2460,3 +2632,3706 @@ index 962e916..2de5b1a 100644
  });
  
  test('renderSessionLine hides session name by default', () => {
+diff --git a/bin/agy-side b/bin/agy-side
+new file mode 100755
+index 0000000..6c54061
+--- /dev/null
++++ b/bin/agy-side
+@@ -0,0 +1,26 @@
++#!/bin/sh
++# agy-side: open the agy-hud live sidebar for the agy session in this pane/dir.
++#   inside tmux : splits the current pane (right side, AGY_SIDE_WIDTH cols, default 52)
++#   elsewhere   : runs the sidebar in this terminal, following agy in $PWD
++#                 (VS Code: split the terminal, then run `agy-side`)
++#   --here      : always run in the current terminal
++self=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
++HUD_DIR=$(cd "$(dirname "$self")/.." && pwd)
++NODE=${AGY_HUD_NODE:-$(command -v node 2>/dev/null)}
++WATCH="$HUD_DIR/dist/watch/index.js"
++WIDTH=${AGY_SIDE_WIDTH:-52}
++[ -n "$NODE" ] || { echo "agy-side: node not found on PATH" >&2; exit 1; }
++[ -f "$WATCH" ] || { echo "agy-side: missing $WATCH (run npm run build in $HUD_DIR)" >&2; exit 1; }
++q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
++
++case "${1:-}" in
++  -h|--help) sed -n '2,7p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
++  --here) shift; exec "$NODE" "$WATCH" --cwd "$PWD" "$@" ;;
++esac
++
++if [ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ]; then
++  extra=""; for a in "$@"; do extra="$extra $(q "$a")"; done
++  exec tmux split-window -h -d -l "$WIDTH" -t "$TMUX_PANE" \
++    "$(q "$NODE") $(q "$WATCH") --pane $(q "$TMUX_PANE") --cwd $(q "$PWD")$extra"
++fi
++exec "$NODE" "$WATCH" --cwd "$PWD" "$@"
+diff --git a/bin/agyx b/bin/agyx
+new file mode 100755
+index 0000000..ed2c336
+--- /dev/null
++++ b/bin/agyx
+@@ -0,0 +1,24 @@
++#!/bin/sh
++# agyx: run agy with the agy-hud live sidebar. All arguments go to agy.
++#   inside tmux : opens the sidebar on the right and closes it when agy exits
++#   elsewhere   : runs agy; split the terminal and run `agy-side` for the sidebar
++self=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
++HUD_DIR=$(cd "$(dirname "$self")/.." && pwd)
++NODE=${AGY_HUD_NODE:-$(command -v node 2>/dev/null)}
++WATCH="$HUD_DIR/dist/watch/index.js"
++WIDTH=${AGY_SIDE_WIDTH:-52}
++AGY=${AGY_BIN:-agy}
++q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
++
++if [ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ] && [ -n "$NODE" ] && [ -f "$WATCH" ]; then
++  side=$(tmux split-window -h -d -l "$WIDTH" -t "$TMUX_PANE" -P -F '#{pane_id}' \
++    "$(q "$NODE") $(q "$WATCH") --pane $(q "$TMUX_PANE") --cwd $(q "$PWD")" 2>/dev/null)
++  "$AGY" "$@"
++  status=$?
++  [ -n "$side" ] && tmux kill-pane -t "$side" 2>/dev/null
++  exit $status
++fi
++if [ -z "${TMUX:-}" ]; then
++  echo "agyx: not in tmux; for a sidebar split this terminal and run: agy-side" >&2
++fi
++exec "$AGY" "$@"
+diff --git a/hooks.json b/hooks.json
+new file mode 100644
+index 0000000..8fd0eef
+--- /dev/null
++++ b/hooks.json
+@@ -0,0 +1,10 @@
++{
++  "agy-hud-telemetry": {
++    "SessionStart": [{ "command": "./scripts/hook-event.sh SessionStart", "timeout": 3 }],
++    "PreInvocation": [{ "command": "./scripts/hook-event.sh PreInvocation", "timeout": 3 }],
++    "PostInvocation": [{ "command": "./scripts/hook-event.sh PostInvocation", "timeout": 3 }],
++    "PreToolUse": [{ "matcher": "*", "hooks": [{ "command": "./scripts/hook-event.sh PreToolUse", "timeout": 3 }] }],
++    "PostToolUse": [{ "matcher": "*", "hooks": [{ "command": "./scripts/hook-event.sh PostToolUse", "timeout": 3 }] }],
++    "Stop": [{ "command": "./scripts/hook-event.sh Stop", "timeout": 3 }]
++  }
++}
+diff --git a/scripts/hook-event.sh b/scripts/hook-event.sh
+new file mode 100755
+index 0000000..e17d3bd
+--- /dev/null
++++ b/scripts/hook-event.sh
+@@ -0,0 +1,80 @@
++#!/bin/sh
++# agy-hud telemetry hook: append one compact JSON line per lifecycle event to
++#   <configDir>/plugins/agy-hud/events/<conversationId>.jsonl
++# and keep <configDir>/plugins/agy-hud/sessions/<conversationId>.json fresh.
++#
++# Constraints:
++#  - Must be fast (runs synchronously on every tool call): one `date` + one `awk`.
++#  - Must never block or alter the agent. PreToolUse MUST print nothing: agy
++#    treats an empty JSON object without "decision" as a deny.
++#  - Payload keys are protojson camelCase, sorted alphabetically, single line.
++ev="${1:-unknown}"
++base="${AGY_HUD_DATA_DIR:-${ANTIGRAVITY_CONFIG_DIR:-$HOME/.gemini/antigravity-cli}/plugins/agy-hud}"
++[ -d "$base/events" ] || mkdir -p "$base/events" "$base/sessions" 2>/dev/null
++ts=$(date +%s%3N 2>/dev/null)
++case "$ts" in *N|'') ts=$(($(date +%s) * 1000)) ;; esac
++
++cid=$(awk -v ev="$ev" -v ts="$ts" -v base="$base" -v pane="${TMUX_PANE:-}" '
++function str(k,   m) {
++  if (match(buf, "\"" k "\":[ ]*\"[^\"]*\"")) {
++    m = substr(buf, RSTART, RLENGTH); sub("^\"" k "\":[ ]*\"", "", m); sub("\"$", "", m)
++    sub("\\\\+$", "", m); return m
++  }
++  return ""
++}
++function num(k,   m) {
++  if (match(buf, "\"" k "\":[ ]*-?[0-9]+")) {
++    m = substr(buf, RSTART, RLENGTH); sub("^\"" k "\":[ ]*", "", m); return m
++  }
++  return "null"
++}
++function flag(k) {
++  if (match(buf, "\"" k "\":[ ]*true")) return "true"
++  if (match(buf, "\"" k "\":[ ]*false")) return "false"
++  return "null"
++}
++function short(s, n) {
++  if (length(s) <= n) return s
++  s = substr(s, 1, n); sub("\\\\u[0-9A-Fa-f]?[0-9A-Fa-f]?[0-9A-Fa-f]?$", "", s); sub("\\\\+$", "", s); return s "…"
++}
++{ buf = buf $0 }
++END {
++  cid = str("conversationId")
++  if (cid == "" || cid ~ /[^A-Za-z0-9_-]/) exit
++  root = str("rootConversationId"); if (root == "") root = cid
++  name = ""; arg = ""
++  if (ev == "PreToolUse" || ev == "PostToolUse") {
++    if (match(buf, "\"name\":[ ]*\"[^\"]*\"[ ]*}[ ]*,[ ]*\"transcriptPath\"")) {
++      name = substr(buf, RSTART, RLENGTH); sub("^\"name\":[ ]*\"", "", name); sub("\".*$", "", name)
++    }
++    if (ev == "PreToolUse") {
++      arg = str("TargetFile"); if (arg == "") arg = str("AbsolutePath"); if (arg == "") arg = str("Path")
++      if (arg == "") arg = str("CommandLine"); if (arg == "") arg = str("Query")
++      arg = short(arg, 160)
++    }
++  }
++  err = "false"; if (ev == "PostToolUse" && str("error") != "") err = "true"
++  line = "{\"t\":" ts ",\"e\":\"" ev "\",\"s\":" num("stepIdx") ",\"i\":" num("invocationNum") ",\"k\":" num("initialNumSteps")
++  if (name != "") line = line ",\"n\":\"" name "\""
++  if (arg != "") line = line ",\"a\":\"" arg "\""
++  if (err == "true") line = line ",\"x\":true"
++  if (ev == "Stop") line = line ",\"r\":\"" str("terminationReason") "\",\"fi\":" flag("fullyIdle")
++  if (root != cid) line = line ",\"sub\":true"
++  print line "}" >> (base "/events/" cid ".jsonl")
++  if ((ev == "SessionStart" || ev == "PreInvocation") && str("cwd") != "") {
++    meta = base "/sessions/" cid ".json"
++    printf "{\"cid\":\"%s\",\"root\":\"%s\",\"cwd\":\"%s\",\"pane\":\"%s\",\"transcript\":\"%s\",\"model\":\"%s\",\"prompt\":\"%s\",\"ts\":%s}\n", cid, root, str("cwd"), pane, str("transcriptPath"), str("modelName"), short(str("lastUserInput"), 200), ts > meta
++  }
++  print cid
++}' 2>/dev/null)
++
++if [ "$ev" = "Stop" ] && [ -n "$cid" ] && [ "${AGY_HUD_NOTIFY:-1}" != "0" ]; then
++  node_bin=$(command -v node 2>/dev/null)
++  if [ -n "$node_bin" ] && [ -f ./dist/hooks/notify.js ]; then
++    ( "$node_bin" ./dist/hooks/notify.js --conversation "$cid" --hook-ppid "$PPID" </dev/null >/dev/null 2>&1 & ) 2>/dev/null
++  fi
++fi
++
++# PreToolUse must stay silent (see header). Other events accept an empty object.
++[ "$ev" = "PreToolUse" ] || printf '{}'
++exit 0
+diff --git a/scripts/install-title.mjs b/scripts/install-title.mjs
+new file mode 100644
+index 0000000..cd732ce
+--- /dev/null
++++ b/scripts/install-title.mjs
+@@ -0,0 +1,72 @@
++// Install the agy-hud terminal title wrapper and register it in settings.json
++// (`title` block). Leaves every other settings key untouched.
++import * as fs from 'node:fs';
++import * as os from 'node:os';
++import * as path from 'node:path';
++import { spawnSync } from 'node:child_process';
++import { fileURLToPath } from 'node:url';
++
++function fail(message) {
++  console.error(`[agy-hud] ${message}`);
++  process.exit(1);
++}
++
++function expandHome(value) {
++  if (value === '~') return os.homedir();
++  if (value.startsWith('~/')) return path.join(os.homedir(), value.slice(2));
++  return value;
++}
++
++function shellQuote(value) {
++  return `'${value.replaceAll("'", `'"'"'`)}'`;
++}
++
++if (process.platform === 'win32') fail('install-title.mjs supports POSIX shells only.');
++
++const scriptDir = path.dirname(fileURLToPath(import.meta.url));
++const pluginRoot = path.resolve(scriptDir, '..');
++const entryPath = path.join(pluginRoot, 'dist', 'title.js');
++if (!fs.existsSync(entryPath)) fail(`Missing compiled entrypoint: ${entryPath} (run npm run build)`);
++
++const configuredDir = process.env.ANTIGRAVITY_CONFIG_DIR?.trim();
++const configDir = path.resolve(expandHome(configuredDir || path.join(os.homedir(), '.gemini', 'antigravity-cli')));
++const settingsPath = path.join(configDir, 'settings.json');
++let settings = {};
++if (fs.existsSync(settingsPath)) {
++  try {
++    settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
++  } catch (error) {
++    fail(`Refusing to overwrite invalid JSON in ${settingsPath}: ${error instanceof Error ? error.message : 'parse error'}`);
++  }
++}
++if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
++  fail(`Refusing to overwrite non-object settings in ${settingsPath}.`);
++}
++
++fs.mkdirSync(configDir, { recursive: true });
++const wrapperPath = path.join(configDir, 'agy-hud-title.sh');
++const wrapper = `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(entryPath)}\n`;
++const wrapperTemp = `${wrapperPath}.${process.pid}.tmp`;
++fs.writeFileSync(wrapperTemp, wrapper, { encoding: 'utf8', mode: 0o755 });
++fs.renameSync(wrapperTemp, wrapperPath);
++fs.chmodSync(wrapperPath, 0o755);
++
++const verification = spawnSync(wrapperPath, [], {
++  input: JSON.stringify({ cwd: pluginRoot, agent_state: 'idle', conversation_title: 'install check' }),
++  encoding: 'utf8',
++  timeout: 5000,
++});
++if (verification.status !== 0 || !verification.stdout.trim()) {
++  fail(`Title verification failed: ${verification.stderr?.trim() || `exit ${verification.status}`}`);
++}
++
++const current = settings.title && typeof settings.title === 'object' && !Array.isArray(settings.title) ? settings.title : {};
++settings.title = { ...current, type: 'command', command: shellQuote(wrapperPath) };
++
++const settingsTemp = `${settingsPath}.${process.pid}.tmp`;
++fs.writeFileSync(settingsTemp, `${JSON.stringify(settings, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
++fs.renameSync(settingsTemp, settingsPath);
++
++console.log(`[agy-hud] Installed title wrapper: ${wrapperPath} -> "${verification.stdout.trim()}"`);
++console.log('[agy-hud] VS Code: set "terminal.integrated.tabs.title": "${process}${separator}${sequence}" to show it on terminal tabs.');
++console.log('[agy-hud] tmux: `set -g set-titles on`, or show #{pane_title} via pane-border-format.');
+diff --git a/src/hooks/notify.ts b/src/hooks/notify.ts
+new file mode 100644
+index 0000000..d240548
+--- /dev/null
++++ b/src/hooks/notify.ts
+@@ -0,0 +1,159 @@
++/**
++ * Stop-hook notifier. Spawned detached by `scripts/hook-event.sh Stop`:
++ *   node dist/hooks/notify.js --conversation <cid> --hook-ppid <pid>
++ *
++ * Decides from the conversation's hook event log whether the finished turn
++ * deserves a notification (root conversation, not cancelled, fully idle,
++ * long enough) and then rings the bell / tmux / user command.
++ */
++import * as fs from 'node:fs';
++import { fileURLToPath } from 'node:url';
++import { realpathSync } from 'node:fs';
++import { loadConfig, type HudConfig } from '../config.js';
++import {
++  createTelemetryState,
++  getEventsPath,
++  getSessionsDir,
++  getTelemetryDataDir,
++  ingestEventLines,
++  type HookEvent,
++} from '../telemetry.js';
++import {
++  formatDurationShort,
++  projectName,
++  resolveAncestorTty,
++  resolvePaneTty,
++  sendNotification,
++  type NotifyDeps,
++} from '../notify.js';
++import * as path from 'node:path';
++
++export interface StopDecision {
++  notify: boolean;
++  reason: string;
++  durationMs?: number;
++  stop?: HookEvent;
++}
++
++export function decideStopNotification(eventsText: string, minTurnSeconds: number): StopDecision {
++  const lines = eventsText.split('\n').filter((l) => l.trim());
++  let stop: HookEvent | null = null;
++  for (let i = lines.length - 1; i >= 0; i -= 1) {
++    try {
++      const ev = JSON.parse(lines[i]) as HookEvent;
++      if (ev.e === 'Stop') {
++        stop = ev;
++        break;
++      }
++    } catch {
++      // skip
++    }
++  }
++  if (!stop) return { notify: false, reason: 'no-stop' };
++  if (stop.sub) return { notify: false, reason: 'subagent', stop };
++  if (stop.r === 'USER_CANCELED') return { notify: false, reason: 'cancelled', stop };
++  if (stop.fi === false) return { notify: false, reason: 'background-busy', stop };
++
++  const state = createTelemetryState();
++  ingestEventLines(state, eventsText);
++  const start = state.turnStart;
++  if (start === null) return { notify: false, reason: 'no-turn-start', stop };
++  const durationMs = Math.max(0, stop.t - start);
++  if (durationMs < minTurnSeconds * 1000) return { notify: false, reason: 'short', durationMs, stop };
++  return { notify: true, reason: 'ok', durationMs, stop };
++}
++
++function parseArgs(argv: string[]): { conversation: string | null; hookPpid: number | null } {
++  let conversation: string | null = null;
++  let hookPpid: number | null = null;
++  for (let i = 0; i < argv.length; i += 1) {
++    if (argv[i] === '--conversation') conversation = argv[++i] ?? null;
++    else if (argv[i] === '--hook-ppid') {
++      const n = Number(argv[++i]);
++      hookPpid = Number.isInteger(n) && n > 1 ? n : null;
++    }
++  }
++  return { conversation, hookPpid };
++}
++
++function readSessionCwd(cid: string): string | null {
++  try {
++    const meta = JSON.parse(fs.readFileSync(path.join(getSessionsDir(), `${cid}.json`), 'utf8')) as { cwd?: string };
++    return typeof meta.cwd === 'string' && meta.cwd ? meta.cwd : null;
++  } catch {
++    return null;
++  }
++}
++
++export async function runStopNotifier(
++  argv: string[] = process.argv.slice(2),
++  overrides: { config?: HudConfig; deps?: NotifyDeps } = {},
++): Promise<StopDecision> {
++  const { conversation, hookPpid } = parseArgs(argv);
++  if (!conversation || !/^[A-Za-z0-9_-]{1,128}$/.test(conversation)) return { notify: false, reason: 'bad-args' };
++  const config = overrides.config ?? await loadConfig();
++  if (!config.notify.enabled) return { notify: false, reason: 'disabled' };
++
++  let text = '';
++  try {
++    text = fs.readFileSync(getEventsPath(conversation), 'utf8');
++  } catch {
++    return { notify: false, reason: 'no-events' };
++  }
++  const decision = decideStopNotification(text, config.notify.minTurnSeconds);
++  if (!decision.notify) {
++    appendNotifyLog(conversation, decision, []);
++    return decision;
++  }
++
++  const pane = process.env.TMUX_PANE?.trim() || null;
++  const tty = (pane ? resolvePaneTty(pane) : null) ?? (hookPpid ? resolveAncestorTty(hookPpid) : null);
++  const zh = String(config.language).startsWith('zh');
++  const failed = decision.stop?.r === 'ERROR' || decision.stop?.r?.startsWith('MAX_');
++  const dur = formatDurationShort(decision.durationMs ?? 0);
++  const message = failed
++    ? (zh ? `已停止 (${decision.stop?.r}) · ${dur}` : `stopped (${decision.stop?.r}) · ${dur}`)
++    : (zh ? `完成 · ${dur}` : `done · ${dur}`);
++  const sent = sendNotification(config.notify, {
++    title: `agy · ${projectName(readSessionCwd(conversation))}`,
++    message,
++    pane,
++    tty,
++  }, overrides.deps);
++  appendNotifyLog(conversation, decision, sent);
++  return decision;
++}
++
++function appendNotifyLog(cid: string, decision: StopDecision, sent: string[]): void {
++  try {
++    const file = path.join(getTelemetryDataDir(), 'notify.log');
++    try {
++      if (fs.statSync(file).size > 256 * 1024) fs.renameSync(file, `${file}.1`);
++    } catch {
++      // no log yet
++    }
++    fs.appendFileSync(file, `${JSON.stringify({
++      ts: new Date().toISOString(),
++      cid,
++      reason: decision.reason,
++      durationMs: decision.durationMs,
++      stop: decision.stop?.r,
++      sent,
++    })}\n`);
++  } catch {
++    // best effort
++  }
++}
++
++const scriptPath = fileURLToPath(import.meta.url);
++const argvPath = process.argv[1];
++const isSamePath = (a: string, b: string): boolean => {
++  try {
++    return realpathSync(a) === realpathSync(b);
++  } catch {
++    return a === b;
++  }
++};
++if (argvPath && isSamePath(argvPath, scriptPath)) {
++  void runStopNotifier().catch(() => {});
++}
+diff --git a/src/notify.ts b/src/notify.ts
+new file mode 100644
+index 0000000..5b8dbce
+--- /dev/null
++++ b/src/notify.ts
+@@ -0,0 +1,162 @@
++/**
++ * Lightweight notifications for agy turns:
++ *  - terminal bell written to the agy process' tty (tmux flags the window,
++ *    VS Code shows a bell on the terminal tab),
++ *  - `tmux display-message` on the agy pane,
++ *  - an optional user command receiving AGY_NOTIFY_TITLE / AGY_NOTIFY_MSG.
++ */
++import * as fs from 'node:fs';
++import * as path from 'node:path';
++import { spawn, execFileSync } from 'node:child_process';
++import type { HudConfig, NotifyConfig } from './config.js';
++import type { StdinData } from './types.js';
++import type { StatusSnapshot } from './session-status.js';
++
++export interface NotificationPayload {
++  title: string;
++  message: string;
++  pane?: string | null;
++  tty?: string | null;
++}
++
++export interface NotifyDeps {
++  writeTty: (tty: string, data: string) => void;
++  spawnDetached: (cmd: string, args: string[], env?: NodeJS.ProcessEnv) => void;
++}
++
++const defaultDeps: NotifyDeps = {
++  writeTty: (tty, data) => {
++    const fd = fs.openSync(tty, fs.constants.O_WRONLY | fs.constants.O_NOCTTY | fs.constants.O_NONBLOCK);
++    try {
++      fs.writeSync(fd, data);
++    } finally {
++      fs.closeSync(fd);
++    }
++  },
++  spawnDetached: (cmd, args, env) => {
++    const child = spawn(cmd, args, { detached: true, stdio: 'ignore', env: env ?? process.env });
++    child.on('error', () => {});
++    child.unref();
++  },
++};
++
++function readParentPid(pid: number): number | null {
++  try {
++    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
++    // pid (comm) state ppid ...; comm may contain spaces/parens.
++    const after = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
++    const ppid = Number(after[1]);
++    return Number.isInteger(ppid) && ppid > 1 ? ppid : null;
++  } catch {
++    return null;
++  }
++}
++
++function ttyOfPid(pid: number): string | null {
++  for (const fd of [0, 1, 2]) {
++    try {
++      const target = fs.readlinkSync(`/proc/${pid}/fd/${fd}`);
++      if (/^\/dev\/(pts\/\d+|tty\w*)$/.test(target)) return target;
++    } catch {
++      // keep looking
++    }
++  }
++  return null;
++}
++
++/** Find the controlling terminal of the nearest ancestor attached to one (agy itself). */
++export function resolveAncestorTty(startPid: number, maxDepth = 5): string | null {
++  let pid: number | null = startPid;
++  for (let depth = 0; pid !== null && depth < maxDepth; depth += 1) {
++    const tty = ttyOfPid(pid);
++    if (tty) return tty;
++    pid = readParentPid(pid);
++  }
++  return null;
++}
++
++export function resolvePaneTty(pane: string): string | null {
++  try {
++    const out = execFileSync('tmux', ['display-message', '-p', '-t', pane, '#{pane_tty}'], {
++      timeout: 1000,
++      encoding: 'utf8',
++      stdio: ['ignore', 'pipe', 'ignore'],
++    }).trim();
++    return out.startsWith('/dev/') ? out : null;
++  } catch {
++    return null;
++  }
++}
++
++export function sendNotification(cfg: NotifyConfig, payload: NotificationPayload, deps: NotifyDeps = defaultDeps): string[] {
++  const sent: string[] = [];
++  if (cfg.bell && payload.tty) {
++    try {
++      deps.writeTty(payload.tty, '\x07');
++      sent.push('bell');
++    } catch {
++      // tty gone or not writable
++    }
++  }
++  if (cfg.tmuxMessage && payload.pane) {
++    try {
++      deps.spawnDetached('tmux', ['display-message', '-d', '5000', '-t', payload.pane, `${payload.title}: ${payload.message}`]);
++      sent.push('tmux');
++    } catch {
++      // tmux unavailable
++    }
++  }
++  if (cfg.command) {
++    try {
++      deps.spawnDetached('sh', ['-c', cfg.command], {
++        ...process.env,
++        AGY_NOTIFY_TITLE: payload.title,
++        AGY_NOTIFY_MSG: payload.message,
++      });
++      sent.push('command');
++    } catch {
++      // ignore
++    }
++  }
++  return sent;
++}
++
++export function formatDurationShort(ms: number): string {
++  const total = Math.max(0, Math.round(ms / 1000));
++  if (total < 60) return `${total}s`;
++  const minutes = Math.floor(total / 60);
++  const seconds = total % 60;
++  if (minutes < 60) return seconds ? `${minutes}m ${seconds}s` : `${minutes}m`;
++  const hours = Math.floor(minutes / 60);
++  const rem = minutes % 60;
++  return rem ? `${hours}h ${rem}m` : `${hours}h`;
++}
++
++export function projectName(cwd: string | null | undefined): string {
++  if (!cwd) return 'agy';
++  return path.basename(cwd.replace(/\/+$/, '')) || cwd;
++}
++
++/** Status-line driven: notify once when a tool confirmation dialog appears. */
++export function notifyConfirmPending(
++  config: HudConfig,
++  stdin: StdinData,
++  previous: StatusSnapshot | null,
++  deps: NotifyDeps = defaultDeps,
++): boolean {
++  const cfg = config.notify;
++  if (!cfg?.enabled || !cfg.onConfirmPending) return false;
++  if (stdin.tool_confirmation_pending !== true) return false;
++  if (previous?.confirmPending === true) return false;
++  const pane = process.env.TMUX_PANE?.trim() || null;
++  const tty = (pane ? resolvePaneTty(pane) : null) ?? resolveAncestorTty(process.ppid);
++  const zh = String(config.language).startsWith('zh');
++  const cwd = stdin.cwd ?? stdin.workspace?.current_dir;
++  sendNotification(cfg, {
++    title: `agy · ${projectName(cwd)}`,
++    message: zh ? '等待你确认工具调用' : 'waiting for tool confirmation',
++    pane,
++    tty,
++  }, deps);
++  return true;
++}
+diff --git a/src/render/lines/speed.ts b/src/render/lines/speed.ts
+new file mode 100644
+index 0000000..f87ecad
+--- /dev/null
++++ b/src/render/lines/speed.ts
+@@ -0,0 +1,26 @@
++import { label } from '../colors.js';
++import type { RenderContext } from '../../types.js';
++import type { TelemetrySummary } from '../../telemetry.js';
++
++export function formatTps(value: number): string {
++  if (!Number.isFinite(value) || value < 0) return '0';
++  return value >= 10 ? value.toFixed(0) : value.toFixed(1);
++}
++
++/** `⚡ 58 tok/s (avg 61)`; estimated values (no hook timing) are prefixed with `~`. */
++export function formatTurnSpeed(summary: TelemetrySummary | null | undefined): { main: string; avg: string | null } | null {
++  if (!summary) return null;
++  const { lastTps, avgTps } = summary;
++  if (lastTps === null && avgTps === null) return null;
++  const prefix = summary.estimated ? '~' : '';
++  const main = `⚡ ${lastTps !== null ? `${prefix}${formatTps(lastTps)}` : '—'} tok/s`;
++  const avg = avgTps !== null ? `(avg ${prefix}${formatTps(avgTps)})` : null;
++  return { main, avg };
++}
++
++export function renderTurnSpeed(ctx: RenderContext): string | null {
++  if (!ctx.config?.display?.showTurnSpeed) return null;
++  const parts = formatTurnSpeed(ctx.telemetry);
++  if (!parts) return null;
++  return parts.avg ? `${parts.main} ${label(parts.avg, ctx.config?.colors)}` : parts.main;
++}
+diff --git a/src/session-status.ts b/src/session-status.ts
+new file mode 100644
+index 0000000..9de4ec3
+--- /dev/null
++++ b/src/session-status.ts
+@@ -0,0 +1,102 @@
++/**
++ * Per-conversation status snapshots written by the status line process.
++ *
++ * The status line is the only place that sees agy's live session JSON
++ * (agent state, model, context, quota, confirmation dialogs). Persisting a
++ * small subset lets the long-running sidebar (`agy-hud watch`) and the
++ * notification logic use it without polling agy.
++ */
++import * as fs from 'node:fs';
++import * as path from 'node:path';
++import type { StdinData } from './types.js';
++import { getSessionsDir } from './telemetry.js';
++
++export interface StatusSnapshot {
++  ts: number;
++  cid: string;
++  cwd: string | null;
++  pane: string | null;
++  agentState: string | null;
++  cycleMode: string | null;
++  title: string | null;
++  model: string | null;
++  contextUsedTokens: number | null;
++  contextWindowSize: number | null;
++  contextPercent: number | null;
++  confirmPending: boolean;
++  pendingInput: number;
++  transcriptPath: string | null;
++  terminalWidth: number | null;
++  quota: StdinData['quota'] | null;
++}
++
++const CONVERSATION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
++
++function num(value: unknown): number | null {
++  return typeof value === 'number' && Number.isFinite(value) ? value : null;
++}
++
++function str(value: unknown): string | null {
++  return typeof value === 'string' && value.trim() ? value.trim() : null;
++}
++
++export function buildStatusSnapshot(stdin: StdinData, now: number): StatusSnapshot | null {
++  const cid = str(stdin.conversation_id) ?? str(stdin.session_id);
++  if (!cid || !CONVERSATION_ID_RE.test(cid)) return null;
++  const raw = stdin as StdinData & Record<string, unknown>;
++  const cw = stdin.context_window ?? undefined;
++  const usage = cw?.current_usage ?? undefined;
++  const used = usage
++    ? (num(usage.input_tokens) ?? 0) + (num(usage.cache_read_input_tokens) ?? 0) + (num(usage.cache_creation_input_tokens) ?? 0)
++    : null;
++  return {
++    ts: now,
++    cid,
++    cwd: str(stdin.cwd) ?? str(stdin.workspace?.current_dir) ?? null,
++    pane: str(process.env.TMUX_PANE) ?? null,
++    agentState: str(stdin.agent_state),
++    cycleMode: str(raw.cycle_mode),
++    title: str(raw.conversation_title),
++    model: str(stdin.model?.display_name) ?? str(stdin.model?.id),
++    contextUsedTokens: used && used > 0 ? used : null,
++    contextWindowSize: num(cw?.context_window_size),
++    contextPercent: num(cw?.used_percentage),
++    confirmPending: stdin.tool_confirmation_pending === true,
++    pendingInput: num(stdin.pending_input_count) ?? 0,
++    transcriptPath: str(stdin.transcript_path),
++    terminalWidth: num(stdin.terminal_width),
++    quota: stdin.quota && typeof stdin.quota === 'object' ? stdin.quota : null,
++  };
++}
++
++export function getStatusSnapshotPath(cid: string, homeDir?: string): string {
++  return path.join(getSessionsDir(homeDir), `${cid}.status.json`);
++}
++
++export function readStatusSnapshot(filePath: string): StatusSnapshot | null {
++  try {
++    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as StatusSnapshot;
++    return parsed && typeof parsed.cid === 'string' ? parsed : null;
++  } catch {
++    return null;
++  }
++}
++
++/** Writes the snapshot and returns the previous one (for transition detection). */
++export function recordStatusSnapshot(stdin: StdinData, now: number = Date.now()): StatusSnapshot | null {
++  // Keep unit tests from writing into the real config directory.
++  if (process.env.NODE_TEST_CONTEXT && !process.env.AGY_HUD_FORCE_STATUS_SNAPSHOT) return null;
++  const snapshot = buildStatusSnapshot(stdin, now);
++  if (!snapshot) return null;
++  const filePath = getStatusSnapshotPath(snapshot.cid);
++  const previous = readStatusSnapshot(filePath);
++  try {
++    fs.mkdirSync(path.dirname(filePath), { recursive: true });
++    const tmp = `${filePath}.${process.pid}.tmp`;
++    fs.writeFileSync(tmp, JSON.stringify(snapshot), 'utf8');
++    fs.renameSync(tmp, filePath);
++  } catch {
++    // best effort
++  }
++  return previous;
++}
+diff --git a/src/telemetry.ts b/src/telemetry.ts
+new file mode 100644
+index 0000000..cecd3be
+--- /dev/null
++++ b/src/telemetry.ts
+@@ -0,0 +1,817 @@
++/**
++ * Turn telemetry: output speed, time breakdown and a live activity model.
++ *
++ * Sources:
++ *  - Hook events written by `scripts/hook-event.sh` into
++ *    `<hudDir>/events/<conversationId>.jsonl` (precise millisecond timing).
++ *  - The conversation transcript (`PLANNER_RESPONSE.output_tokens`, tool calls).
++ *
++ * `PreInvocation.initialNumSteps` equals the `step_index` of the planner
++ * response that invocation produces, which gives an exact join key between
++ * hook timing and transcript token counts.
++ *
++ * Without hook events the module falls back to estimating generation time
++ * from transcript `created_at` gaps (second resolution, flagged `estimated`).
++ */
++import * as fs from 'node:fs';
++import * as os from 'node:os';
++import * as path from 'node:path';
++import { createHash } from 'node:crypto';
++import { getHudPluginDir } from './antigravity-config-dir.js';
++
++export const TELEMETRY_STATE_VERSION = 4;
++
++const MAX_RECENT = 60;
++const MAX_TPS_HISTORY = 30;
++const MAX_PENDING = 50;
++const MAX_PLANNER_TOKENS = 300;
++const MAX_FILES = 40;
++const MIN_SPEED_SAMPLE_MS = 500;
++const MIN_SPEED_SAMPLE_TOKENS = 20;
++const MIN_ESTIMATE_SAMPLE_MS = 1000;
++const MAX_ESTIMATE_SAMPLE_MS = 300_000;
++const ESTIMATE_BREAK_TYPES = new Set(['USER_INPUT', 'SYSTEM_MESSAGE', 'CHECKPOINT', 'CONVERSATION_HISTORY']);
++const CACHE_MISS_MIN_TOKENS = 30_000;
++const READ_CHUNK_BYTES = 1024 * 1024;
++const FILE_EDIT_TOOLS = new Set([
++  'edit_file', 'write_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content',
++  'create_file', 'apply_patch', 'str_replace_based_edit_tool',
++]);
++const FILE_ARG_KEYS = ['TargetFile', 'Path', 'AbsolutePath', 'file_path', 'path'];
++
++export interface HookEvent {
++  t: number;
++  e: string;
++  s?: number | null;
++  i?: number | null;
++  k?: number | null;
++  n?: string;
++  a?: string;
++  x?: boolean;
++  r?: string;
++  fi?: boolean | null;
++  sub?: boolean;
++}
++
++export interface TimelineItem {
++  kind: 'gen' | 'tool';
++  label: string;
++  detail?: string;
++  start: number;
++  durMs: number;
++  stepIndex?: number | null;
++  tokens?: number | null;
++  tps?: number | null;
++  error?: boolean;
++}
++
++interface PendingInvocation {
++  start: number;
++  end: number;
++  stepIndex: number;
++}
++
++interface OpenTool {
++  name: string;
++  arg?: string;
++  stepIdx: number | null;
++  start: number;
++}
++
++export interface CacheMissInfo {
++  stepIndex: number;
++  tokens: number;
++  at: number | null;
++}
++
++export interface TelemetryState {
++  version: number;
++  hasHookEvents: boolean;
++  firstEventAt?: number | null;
++  firstPrompt?: string | null;
++  openInvocation: { start: number; stepIndex: number | null } | null;
++  openTools: OpenTool[];
++  toolBusySince: number | null;
++  lastEventAt: number | null;
++  lastEvent: string | null;
++  stoppedAt: number | null;
++  stopFullyIdle: boolean | null;
++  stopReason: string | null;
++  turnStart: number | null;
++  turnIndex: number;
++  turnInvocations: number;
++  turnTools: number;
++  turnOutputTokens: number;
++  genMs: number;
++  toolMs: number;
++  idleMs: number;
++  invocationCount: number;
++  speedOutputTokens: number;
++  speedGenMs: number;
++  lastTps: number | null;
++  tpsHistory: number[];
++  pending: PendingInvocation[];
++  plannerTokens: Record<string, number>;
++  recent: TimelineItem[];
++  toolTotals: Record<string, { ms: number; count: number }>;
++  // transcript-derived
++  model: string | null;
++  files: string[];
++  contextTokens: number | null;
++  cacheReadTokens: number;
++  inputTokens: number;
++  lastCacheMiss: CacheMissInfo | null;
++  lastTranscriptAt: number | null;
++  lastTranscriptType: string | null;
++  // transcript-only estimate (used when no hook events exist)
++  estPlanner: { stepIndex: number; at: number; tokens: number } | null;
++  estOutputTokens: number;
++  estGenMs: number;
++  estLastTps: number | null;
++  estTpsHistory: number[];
++}
++
++export type ActivityKind = 'generating' | 'tool' | 'idle' | 'background' | 'working' | 'unknown';
++
++export interface TelemetrySummary {
++  hasHookEvents: boolean;
++  firstEventAt: number | null;
++  firstPrompt: string | null;
++  estimated: boolean;
++  lastTps: number | null;
++  avgTps: number | null;
++  tpsHistory: number[];
++  genMs: number;
++  toolMs: number;
++  idleMs: number;
++  invocationCount: number;
++  activity: { kind: ActivityKind; since: number | null; tool?: string; arg?: string; parallel?: number };
++  turn: { index: number; start: number | null; invocations: number; tools: number; outputTokens: number };
++  recent: TimelineItem[];
++  topTools: Array<{ name: string; ms: number; count: number }>;
++  files: string[];
++  model: string | null;
++  contextTokens: number | null;
++  cacheHit: { read: number; total: number; percent: number } | null;
++  lastCacheMiss: CacheMissInfo | null;
++}
++
++export function createTelemetryState(): TelemetryState {
++  return {
++    version: TELEMETRY_STATE_VERSION,
++    hasHookEvents: false,
++    openInvocation: null,
++    openTools: [],
++    toolBusySince: null,
++    lastEventAt: null,
++    lastEvent: null,
++    stoppedAt: null,
++    stopFullyIdle: null,
++    stopReason: null,
++    turnStart: null,
++    turnIndex: 0,
++    turnInvocations: 0,
++    turnTools: 0,
++    turnOutputTokens: 0,
++    genMs: 0,
++    toolMs: 0,
++    idleMs: 0,
++    invocationCount: 0,
++    speedOutputTokens: 0,
++    speedGenMs: 0,
++    lastTps: null,
++    tpsHistory: [],
++    pending: [],
++    plannerTokens: {},
++    recent: [],
++    toolTotals: {},
++    model: null,
++    files: [],
++    contextTokens: null,
++    cacheReadTokens: 0,
++    inputTokens: 0,
++    lastCacheMiss: null,
++    lastTranscriptAt: null,
++    lastTranscriptType: null,
++    estPlanner: null,
++    estOutputTokens: 0,
++    estGenMs: 0,
++    estLastTps: null,
++    estTpsHistory: [],
++  };
++}
++
++function pushCapped<T>(list: T[], item: T, cap: number): void {
++  list.push(item);
++  if (list.length > cap) list.splice(0, list.length - cap);
++}
++
++function finiteNumber(value: unknown): number | null {
++  return typeof value === 'number' && Number.isFinite(value) ? value : null;
++}
++
++// ---------------------------------------------------------------------------
++// Hook events
++// ---------------------------------------------------------------------------
++
++function finalizeInvocationTokens(state: TelemetryState, inv: PendingInvocation, tokens: number): void {
++  const durMs = Math.max(0, inv.end - inv.start);
++  state.turnOutputTokens += tokens;
++  let tps: number | null = null;
++  if (durMs >= MIN_SPEED_SAMPLE_MS && tokens >= MIN_SPEED_SAMPLE_TOKENS) {
++    tps = tokens / (durMs / 1000);
++    state.speedOutputTokens += tokens;
++    state.speedGenMs += durMs;
++    state.lastTps = tps;
++    pushCapped(state.tpsHistory, tps, MAX_TPS_HISTORY);
++  }
++  const item = state.recent.find((r) => r.kind === 'gen' && r.start === inv.start);
++  if (item) {
++    item.tokens = tokens;
++    item.tps = tps;
++  }
++}
++
++function closeInvocation(state: TelemetryState, t: number): void {
++  const open = state.openInvocation;
++  if (!open) return;
++  state.openInvocation = null;
++  const durMs = Math.max(0, t - open.start);
++  state.genMs += durMs;
++  state.invocationCount += 1;
++  state.turnInvocations += 1;
++  pushCapped(state.recent, {
++    kind: 'gen',
++    label: 'model',
++    start: open.start,
++    durMs,
++    stepIndex: open.stepIndex,
++    tokens: null,
++    tps: null,
++  }, MAX_RECENT);
++
++  if (open.stepIndex === null) return;
++  const inv: PendingInvocation = { start: open.start, end: t, stepIndex: open.stepIndex };
++  const key = String(open.stepIndex);
++  const known = state.plannerTokens[key];
++  if (typeof known === 'number') {
++    delete state.plannerTokens[key];
++    finalizeInvocationTokens(state, inv, known);
++  } else {
++    pushCapped(state.pending, inv, MAX_PENDING);
++  }
++}
++
++function closeTool(state: TelemetryState, index: number, t: number, error = false): void {
++  const [tool] = state.openTools.splice(index, 1);
++  if (!tool) return;
++  const durMs = Math.max(0, t - tool.start);
++  const totals = state.toolTotals[tool.name] ?? { ms: 0, count: 0 };
++  totals.ms += durMs;
++  totals.count += 1;
++  state.toolTotals[tool.name] = totals;
++  pushCapped(state.recent, {
++    kind: 'tool',
++    label: tool.name,
++    detail: tool.arg,
++    start: tool.start,
++    durMs,
++    stepIndex: tool.stepIdx,
++    error: error || undefined,
++  }, MAX_RECENT);
++  if (state.openTools.length === 0 && state.toolBusySince !== null) {
++    state.toolMs += Math.max(0, t - state.toolBusySince);
++    state.toolBusySince = null;
++  }
++}
++
++function closeAllTools(state: TelemetryState, t: number): void {
++  while (state.openTools.length > 0) {
++    closeTool(state, 0, t);
++  }
++}
++
++function startTurn(state: TelemetryState, t: number): void {
++  state.turnStart = t;
++  state.turnIndex += 1;
++  state.turnInvocations = 0;
++  state.turnTools = 0;
++  state.turnOutputTokens = 0;
++}
++
++export function applyHookEvent(state: TelemetryState, ev: HookEvent): void {
++  const t = finiteNumber(ev.t);
++  if (t === null || typeof ev.e !== 'string') return;
++  state.hasHookEvents = true;
++  if (state.firstEventAt == null) state.firstEventAt = t;
++  state.lastEventAt = t;
++  state.lastEvent = ev.e;
++
++  switch (ev.e) {
++    case 'PreInvocation': {
++      closeInvocation(state, t);
++      const resumedFromStop = state.stoppedAt !== null;
++      // A Stop with fullyIdle=false means the agent paused for background
++      // tasks and resumes on its own: same turn, and not user idle time.
++      const backgroundContinuation = resumedFromStop && state.stopFullyIdle === false;
++      if (resumedFromStop) {
++        if (!backgroundContinuation) state.idleMs += Math.max(0, t - (state.stoppedAt as number));
++        state.stoppedAt = null;
++        state.stopFullyIdle = null;
++        state.stopReason = null;
++      }
++      if (!backgroundContinuation && (resumedFromStop || ev.i === 0 || state.turnStart === null)) {
++        startTurn(state, t);
++      }
++      state.openInvocation = { start: t, stepIndex: finiteNumber(ev.k) };
++      break;
++    }
++    case 'PreToolUse': {
++      closeInvocation(state, t);
++      if (state.openTools.length === 0) state.toolBusySince = t;
++      state.openTools.push({
++        name: typeof ev.n === 'string' && ev.n ? ev.n : 'tool',
++        arg: typeof ev.a === 'string' && ev.a ? ev.a : undefined,
++        stepIdx: finiteNumber(ev.s),
++        start: t,
++      });
++      state.turnTools += 1;
++      break;
++    }
++    case 'PostToolUse': {
++      const step = finiteNumber(ev.s);
++      let index = step !== null ? state.openTools.findIndex((tool) => tool.stepIdx === step) : -1;
++      if (index < 0 && ev.n) index = state.openTools.findIndex((tool) => tool.name === ev.n);
++      if (index < 0 && state.openTools.length > 0) index = 0;
++      if (index >= 0) closeTool(state, index, t, ev.x === true);
++      break;
++    }
++    case 'PostInvocation': {
++      closeInvocation(state, t);
++      closeAllTools(state, t);
++      break;
++    }
++    case 'Stop': {
++      closeInvocation(state, t);
++      closeAllTools(state, t);
++      state.stoppedAt = t;
++      state.stopFullyIdle = typeof ev.fi === 'boolean' ? ev.fi : null;
++      state.stopReason = typeof ev.r === 'string' ? ev.r : null;
++      break;
++    }
++    default:
++      break;
++  }
++}
++
++export function ingestEventLines(state: TelemetryState, text: string): void {
++  for (const line of text.split('\n')) {
++    const trimmed = line.trim();
++    if (!trimmed) continue;
++    try {
++      const parsed = JSON.parse(trimmed) as HookEvent;
++      if (parsed && typeof parsed === 'object') applyHookEvent(state, parsed);
++    } catch {
++      // ignore malformed lines
++    }
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Transcript
++// ---------------------------------------------------------------------------
++
++interface PlannerLine {
++  step_index?: number;
++  type?: string;
++  created_at?: string;
++  model?: string;
++  input_tokens?: number;
++  output_tokens?: number;
++  cache_read_tokens?: number;
++  tool_calls?: Array<{ name?: string; args?: Record<string, unknown> }>;
++}
++
++const CREATED_AT_RE = /"created_at":"([^"]+)"/;
++const TYPE_RE = /"type":"([A-Z_]+)"/;
++
++/** The task text of a conversation: user request or the system message that started a subagent. */
++export function extractPrompt(line: string): string | null {
++  let content: unknown;
++  try {
++    content = (JSON.parse(line) as { content?: unknown }).content;
++  } catch {
++    return null;
++  }
++  if (typeof content !== 'string' || !content.trim()) return null;
++  const fromSystem = /content=([\s\S]*?)(?:\n<\/SYSTEM_MESSAGE>|$)/.exec(content);
++  const fromUser = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(content);
++  const text = (fromSystem?.[1] ?? fromUser?.[1] ?? content).replace(/\s+/g, ' ').trim();
++  return text ? text.slice(0, 400) : null;
++}
++
++function parseTime(value: string | undefined): number | null {
++  if (!value) return null;
++  const ms = Date.parse(value);
++  return Number.isFinite(ms) ? ms : null;
++}
++
++function cleanArgString(value: unknown): string | null {
++  if (typeof value !== 'string') return null;
++  // Antigravity transcripts sometimes JSON-encode string args twice ("\"path\"").
++  let s = value.trim();
++  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
++    try {
++      const decoded = JSON.parse(s);
++      if (typeof decoded === 'string') s = decoded;
++    } catch {
++      s = s.slice(1, -1);
++    }
++  }
++  return s || null;
++}
++
++function recordFile(state: TelemetryState, file: string): void {
++  const existing = state.files.indexOf(file);
++  if (existing >= 0) state.files.splice(existing, 1);
++  state.files.unshift(file);
++  if (state.files.length > MAX_FILES) state.files.length = MAX_FILES;
++}
++
++function applyPlannerTokens(state: TelemetryState, stepIndex: number, tokens: number): void {
++  const pendingIndex = state.pending.findIndex((p) => p.stepIndex === stepIndex);
++  if (pendingIndex >= 0) {
++    const [inv] = state.pending.splice(pendingIndex, 1);
++    finalizeInvocationTokens(state, inv, tokens);
++    return;
++  }
++  state.plannerTokens[String(stepIndex)] = tokens;
++  const keys = Object.keys(state.plannerTokens);
++  if (keys.length > MAX_PLANNER_TOKENS) {
++    keys.map(Number).sort((a, b) => a - b).slice(0, keys.length - MAX_PLANNER_TOKENS)
++      .forEach((k) => { delete state.plannerTokens[String(k)]; });
++  }
++}
++
++function closeEstimate(state: TelemetryState, at: number): void {
++  const est = state.estPlanner;
++  if (!est) return;
++  if (at <= est.at) return;
++  state.estPlanner = null;
++  const durMs = at - est.at;
++  if (durMs >= MIN_ESTIMATE_SAMPLE_MS && durMs <= MAX_ESTIMATE_SAMPLE_MS && est.tokens >= MIN_SPEED_SAMPLE_TOKENS) {
++    const tps = est.tokens / (durMs / 1000);
++    state.estOutputTokens += est.tokens;
++    state.estGenMs += durMs;
++    state.estLastTps = tps;
++    pushCapped(state.estTpsHistory, tps, MAX_TPS_HISTORY);
++  }
++}
++
++export function applyTranscriptLine(state: TelemetryState, line: string): void {
++  const head = line.length > 400 ? line.slice(0, 400) : line;
++  const typeMatch = TYPE_RE.exec(head);
++  const createdMatch = CREATED_AT_RE.exec(head);
++  const at = parseTime(createdMatch?.[1]);
++  if (typeMatch && ESTIMATE_BREAK_TYPES.has(typeMatch[1])) {
++    // The model's turn ended without a tool call; its end time is unknown.
++    state.estPlanner = null;
++  }
++  if (at !== null) {
++    closeEstimate(state, at);
++    state.lastTranscriptAt = at;
++  }
++  if (typeMatch) state.lastTranscriptType = typeMatch[1];
++  if (typeMatch && !state.firstPrompt && (typeMatch[1] === 'USER_INPUT' || typeMatch[1] === 'SYSTEM_MESSAGE')) {
++    const prompt = extractPrompt(line);
++    if (prompt) state.firstPrompt = prompt;
++  }
++  if (!typeMatch || typeMatch[1] !== 'PLANNER_RESPONSE') return;
++
++  let entry: PlannerLine;
++  try {
++    entry = JSON.parse(line) as PlannerLine;
++  } catch {
++    return;
++  }
++  const stepIndex = finiteNumber(entry.step_index);
++  const output = finiteNumber(entry.output_tokens);
++  const input = finiteNumber(entry.input_tokens) ?? 0;
++  const cacheRead = finiteNumber(entry.cache_read_tokens) ?? 0;
++
++  if (typeof entry.model === 'string' && entry.model) state.model = entry.model;
++  if (input > 0 || cacheRead > 0) {
++    state.inputTokens += input;
++    state.cacheReadTokens += cacheRead;
++    state.contextTokens = input + cacheRead + (output ?? 0);
++    if (stepIndex !== null && input >= CACHE_MISS_MIN_TOKENS && input > cacheRead) {
++      state.lastCacheMiss = { stepIndex, tokens: input, at };
++    }
++  }
++
++  if (stepIndex !== null && output !== null) {
++    applyPlannerTokens(state, stepIndex, output);
++    // Estimate only planner steps followed by a tool step: the tool step's
++    // created_at approximates the end of generation.
++    const hasToolCalls = Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0;
++    state.estPlanner = at !== null && hasToolCalls ? { stepIndex, at, tokens: output } : null;
++  }
++
++  if (Array.isArray(entry.tool_calls)) {
++    for (const call of entry.tool_calls) {
++      const name = typeof call?.name === 'string' ? call.name : '';
++      if (!FILE_EDIT_TOOLS.has(name) || !call.args || typeof call.args !== 'object') continue;
++      for (const key of FILE_ARG_KEYS) {
++        const file = cleanArgString(call.args[key]);
++        if (file) {
++          recordFile(state, file);
++          break;
++        }
++      }
++    }
++  }
++}
++
++export function ingestTranscriptLines(state: TelemetryState, text: string): void {
++  for (const line of text.split('\n')) {
++    if (line.trim()) applyTranscriptLine(state, line);
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Incremental file reading
++// ---------------------------------------------------------------------------
++
++export interface TailCursor {
++  path: string | null;
++  offset: number;
++  ino?: number;
++}
++
++/**
++ * Reads complete lines appended since `cursor.offset` and feeds them to
++ * `onText`. Returns true when anything was consumed. Resets to 0 when the
++ * file shrank or was replaced (inode change).
++ */
++export function readAppendedLines(cursor: TailCursor, onText: (text: string) => void, onReset?: () => void): boolean {
++  if (!cursor.path) return false;
++  let stat: fs.Stats;
++  try {
++    stat = fs.statSync(cursor.path);
++  } catch {
++    return false;
++  }
++  if (stat.size < cursor.offset || (cursor.ino !== undefined && stat.ino !== cursor.ino)) {
++    cursor.offset = 0;
++    onReset?.();
++  }
++  cursor.ino = stat.ino;
++  if (stat.size === cursor.offset) return false;
++
++  let fd: number;
++  try {
++    fd = fs.openSync(cursor.path, 'r');
++  } catch {
++    return false;
++  }
++  let consumed = false;
++  try {
++    let carry = Buffer.alloc(0);
++    let position = cursor.offset;
++    while (position < stat.size) {
++      const length = Math.min(READ_CHUNK_BYTES, stat.size - position);
++      const chunk = Buffer.alloc(length);
++      const bytesRead = fs.readSync(fd, chunk, 0, length, position);
++      if (bytesRead <= 0) break;
++      position += bytesRead;
++      const data = carry.length > 0 ? Buffer.concat([carry, chunk.subarray(0, bytesRead)]) : chunk.subarray(0, bytesRead);
++      const lastNewline = data.lastIndexOf(0x0a);
++      if (lastNewline < 0) {
++        carry = Buffer.from(data);
++        continue;
++      }
++      onText(data.subarray(0, lastNewline + 1).toString('utf8'));
++      consumed = true;
++      carry = Buffer.from(data.subarray(lastNewline + 1));
++      cursor.offset = position - carry.length;
++    }
++  } finally {
++    fs.closeSync(fd);
++  }
++  return consumed;
++}
++
++// ---------------------------------------------------------------------------
++// Paths & reader
++// ---------------------------------------------------------------------------
++
++export function getTelemetryDataDir(homeDir: string = os.homedir()): string {
++  const override = process.env.AGY_HUD_DATA_DIR?.trim();
++  return override ? override : getHudPluginDir(homeDir);
++}
++
++export function getEventsPath(conversationId: string, homeDir?: string): string {
++  return path.join(getTelemetryDataDir(homeDir), 'events', `${conversationId}.jsonl`);
++}
++
++export function getSessionsDir(homeDir?: string): string {
++  return path.join(getTelemetryDataDir(homeDir), 'sessions');
++}
++
++/** Prefer the compact `transcript.jsonl` sibling of `transcript_full.jsonl`. */
++export function preferCompactTranscript(transcriptPath: string | null | undefined): string | null {
++  if (!transcriptPath) return null;
++  if (path.basename(transcriptPath) === 'transcript_full.jsonl') {
++    const compact = path.join(path.dirname(transcriptPath), 'transcript.jsonl');
++    if (fs.existsSync(compact)) return compact;
++  }
++  return transcriptPath;
++}
++
++export class TelemetryReader {
++  state: TelemetryState;
++  events: TailCursor;
++  transcript: TailCursor;
++
++  constructor(eventsPath: string | null, transcriptPath: string | null, snapshot?: {
++    state: TelemetryState;
++    events: TailCursor;
++    transcript: TailCursor;
++  }) {
++    if (snapshot && snapshot.events.path === eventsPath && snapshot.transcript.path === transcriptPath) {
++      this.state = snapshot.state;
++      this.events = { ...snapshot.events };
++      this.transcript = { ...snapshot.transcript };
++    } else {
++      this.state = createTelemetryState();
++      this.events = { path: eventsPath, offset: 0 };
++      this.transcript = { path: transcriptPath, offset: 0 };
++    }
++  }
++
++  /** Read appended data. Transcript first so planner tokens are known before invocations close. */
++  poll(): boolean {
++    let reset = false;
++    const onReset = () => { reset = true; };
++    // Peek for resets before consuming anything so a reset rebuilds from scratch.
++    const tChanged = readAppendedLines(this.transcript, (text) => ingestTranscriptLines(this.state, text), onReset);
++    const eChanged = readAppendedLines(this.events, (text) => ingestEventLines(this.state, text), onReset);
++    if (reset) {
++      this.state = createTelemetryState();
++      this.events.offset = 0;
++      this.transcript.offset = 0;
++      this.events.ino = undefined;
++      this.transcript.ino = undefined;
++      readAppendedLines(this.transcript, (text) => ingestTranscriptLines(this.state, text));
++      readAppendedLines(this.events, (text) => ingestEventLines(this.state, text));
++      return true;
++    }
++    return tChanged || eChanged;
++  }
++
++  snapshot(): { state: TelemetryState; events: TailCursor; transcript: TailCursor } {
++    return { state: this.state, events: { ...this.events }, transcript: { ...this.transcript } };
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Summary
++// ---------------------------------------------------------------------------
++
++export function summarizeTelemetry(state: TelemetryState, now: number = Date.now()): TelemetrySummary {
++  const useHooks = state.hasHookEvents && state.speedGenMs > 0;
++  const estimated = !useHooks && state.estGenMs > 0;
++  const avgTps = useHooks
++    ? state.speedOutputTokens / (state.speedGenMs / 1000)
++    : estimated ? state.estOutputTokens / (state.estGenMs / 1000) : null;
++  const lastTps = useHooks ? state.lastTps : estimated ? state.estLastTps : null;
++  const tpsHistory = useHooks ? [...state.tpsHistory] : estimated ? [...state.estTpsHistory] : [];
++
++  let activity: TelemetrySummary['activity'] = { kind: 'unknown', since: null };
++  if (state.hasHookEvents) {
++    if (state.openInvocation) {
++      activity = { kind: 'generating', since: state.openInvocation.start };
++    } else if (state.openTools.length > 0) {
++      const first = state.openTools.reduce((a, b) => (a.start <= b.start ? a : b));
++      activity = {
++        kind: 'tool',
++        since: first.start,
++        tool: first.name,
++        arg: first.arg,
++        parallel: state.openTools.length,
++      };
++    } else if (state.stoppedAt !== null) {
++      activity = { kind: state.stopFullyIdle === false ? 'background' : 'idle', since: state.stoppedAt };
++    } else if (state.lastEventAt !== null) {
++      activity = { kind: 'working', since: state.lastEventAt };
++    }
++  } else if (state.lastTranscriptAt !== null) {
++    activity = { kind: 'unknown', since: state.lastTranscriptAt };
++  }
++
++  const liveGen = state.openInvocation ? Math.max(0, now - state.openInvocation.start) : 0;
++  const liveTool = state.toolBusySince !== null ? Math.max(0, now - state.toolBusySince) : 0;
++  const liveIdle = state.stoppedAt !== null ? Math.max(0, now - state.stoppedAt) : 0;
++
++  const topTools = Object.entries(state.toolTotals)
++    .map(([name, v]) => ({ name, ms: v.ms, count: v.count }))
++    .sort((a, b) => b.ms - a.ms)
++    .slice(0, 5);
++
++  const totalInput = state.inputTokens + state.cacheReadTokens;
++  const cacheHit = totalInput > 0
++    ? { read: state.cacheReadTokens, total: totalInput, percent: (state.cacheReadTokens / totalInput) * 100 }
++    : null;
++
++  return {
++    hasHookEvents: state.hasHookEvents,
++    firstEventAt: state.firstEventAt ?? null,
++    firstPrompt: state.firstPrompt ?? null,
++    estimated,
++    lastTps,
++    avgTps,
++    tpsHistory,
++    genMs: state.genMs + liveGen,
++    toolMs: state.toolMs + liveTool,
++    idleMs: state.idleMs + liveIdle,
++    invocationCount: state.invocationCount,
++    activity,
++    turn: {
++      index: state.turnIndex,
++      start: state.turnStart,
++      invocations: state.turnInvocations + (state.openInvocation ? 1 : 0),
++      tools: state.turnTools,
++      outputTokens: state.turnOutputTokens,
++    },
++    recent: [...state.recent],
++    topTools,
++    files: [...state.files],
++    model: state.model,
++    contextTokens: state.contextTokens,
++    cacheHit,
++    lastCacheMiss: state.lastCacheMiss,
++  };
++}
++
++// ---------------------------------------------------------------------------
++// Status line entry point (short-lived process, cached snapshot)
++// ---------------------------------------------------------------------------
++
++interface TelemetryCacheFile {
++  version: number;
++  state: TelemetryState;
++  events: TailCursor;
++  transcript: TailCursor;
++}
++
++function getTelemetryCachePath(conversationKey: string, homeDir: string): string {
++  const hash = createHash('sha256').update(conversationKey).digest('hex').slice(0, 32);
++  return path.join(getTelemetryDataDir(homeDir), 'telemetry-cache', `${hash}.json`);
++}
++
++function readTelemetryCache(cachePath: string): TelemetryCacheFile | null {
++  try {
++    const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as TelemetryCacheFile;
++    if (parsed?.version !== TELEMETRY_STATE_VERSION || parsed.state?.version !== TELEMETRY_STATE_VERSION) return null;
++    return parsed;
++  } catch {
++    return null;
++  }
++}
++
++function writeTelemetryCache(cachePath: string, data: TelemetryCacheFile): void {
++  try {
++    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
++    const tmp = `${cachePath}.${process.pid}.tmp`;
++    fs.writeFileSync(tmp, JSON.stringify(data), 'utf8');
++    fs.renameSync(tmp, cachePath);
++  } catch {
++    // best effort
++  }
++}
++
++export function loadTelemetrySummary(options: {
++  conversationId?: string | null;
++  transcriptPath?: string | null;
++  now?: number;
++  homeDir?: string;
++}): TelemetrySummary | null {
++  const homeDir = options.homeDir ?? os.homedir();
++  const conversationId = options.conversationId?.trim() || null;
++  const transcriptPath = options.transcriptPath?.trim() || null;
++  if (!conversationId && !transcriptPath) return null;
++
++  const eventsPath = conversationId ? getEventsPath(conversationId, homeDir) : null;
++  const cachePath = getTelemetryCachePath(conversationId ?? path.resolve(transcriptPath as string), homeDir);
++  const cached = readTelemetryCache(cachePath);
++  const reader = new TelemetryReader(eventsPath, transcriptPath, cached ?? undefined);
++  const changed = reader.poll();
++  if (changed || !cached) {
++    writeTelemetryCache(cachePath, { version: TELEMETRY_STATE_VERSION, ...reader.snapshot() });
++  }
++  const summary = summarizeTelemetry(reader.state, options.now ?? Date.now());
++  if (summary.avgTps === null && !summary.hasHookEvents) {
++    return summary.contextTokens === null ? null : summary;
++  }
++  return summary;
++}
+diff --git a/src/title.ts b/src/title.ts
+new file mode 100644
+index 0000000..4bb5bd6
+--- /dev/null
++++ b/src/title.ts
+@@ -0,0 +1,83 @@
++/**
++ * Terminal / tab title for agy (`settings.json` → `title.command`).
++ * Receives the same JSON as the status line on stdin and prints one plain line.
++ */
++import * as path from 'node:path';
++import { fileURLToPath } from 'node:url';
++import { realpathSync } from 'node:fs';
++
++export interface TitleInput {
++  cwd?: string;
++  workspace?: { current_dir?: string; project_dir?: string } | null;
++  agent_state?: string;
++  conversation_title?: string;
++  tool_confirmation_pending?: boolean;
++  pending_input_count?: number;
++}
++
++const STATE_ICONS: Record<string, string> = {
++  idle: '✅',
++  working: '⏳',
++  tool_use: '🔧',
++  reviewing: '👀',
++  authenticating: '🔑',
++  initializing: '⌛',
++  error: '❌',
++};
++
++const MAX_TITLE_CHARS = 60;
++
++function clean(value: unknown): string {
++  return typeof value === 'string'
++    ? value.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim()
++    : '';
++}
++
++export function formatTitle(input: TitleInput): string {
++  const dir = clean(input.workspace?.project_dir) || clean(input.workspace?.current_dir) || clean(input.cwd);
++  const project = dir ? (path.basename(dir.replace(/\/+$/, '')) || dir) : 'agy';
++  const state = clean(input.agent_state).toLowerCase();
++  let icon = STATE_ICONS[state] ?? '🤖';
++  let detail = clean(input.conversation_title);
++  if (input.tool_confirmation_pending === true) {
++    icon = '❓';
++    detail = 'confirm?';
++  } else if (!detail) {
++    detail = state || 'agy';
++  }
++  let title = `${icon} ${project} · ${detail}`;
++  const chars = Array.from(title);
++  if (chars.length > MAX_TITLE_CHARS) title = `${chars.slice(0, MAX_TITLE_CHARS - 1).join('')}…`;
++  return title;
++}
++
++async function readAll(): Promise<string> {
++  if (process.stdin.isTTY) return '';
++  const chunks: Buffer[] = [];
++  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
++  return Buffer.concat(chunks).toString('utf8');
++}
++
++export async function runTitle(): Promise<void> {
++  let input: TitleInput = {};
++  try {
++    const raw = await readAll();
++    input = raw.trim() ? JSON.parse(raw) as TitleInput : {};
++  } catch {
++    input = {};
++  }
++  process.stdout.write(`${formatTitle(input)}\n`);
++}
++
++const scriptPath = fileURLToPath(import.meta.url);
++const argvPath = process.argv[1];
++const isSamePath = (a: string, b: string): boolean => {
++  try {
++    return realpathSync(a) === realpathSync(b);
++  } catch {
++    return a === b;
++  }
++};
++if (argvPath && isSamePath(argvPath, scriptPath)) {
++  void runTitle();
++}
+diff --git a/src/watch/agents.ts b/src/watch/agents.ts
+new file mode 100644
+index 0000000..a4705a9
+--- /dev/null
++++ b/src/watch/agents.ts
+@@ -0,0 +1,47 @@
++/**
++ * Subagent tracking for the sidebar. Subagent conversations write their own
++ * hook events (`sub: true`) and session meta with `root` = parent id.
++ */
++import { TelemetryReader, getEventsPath, summarizeTelemetry, type TelemetrySummary } from '../telemetry.js';
++import { resolveTranscriptPath, type SessionCandidate } from './follow.js';
++
++export interface AgentView {
++  cid: string;
++  prompt: string | null;
++  model: string | null;
++  startedAt: number | null;
++  summary: TelemetrySummary;
++}
++
++export class AgentTracker {
++  private readers = new Map<string, TelemetryReader>();
++
++  update(children: SessionCandidate[], now: number): AgentView[] {
++    const seen = new Set<string>();
++    const views: AgentView[] = [];
++    for (const child of children) {
++      seen.add(child.cid);
++      let reader = this.readers.get(child.cid);
++      if (!reader) {
++        reader = new TelemetryReader(getEventsPath(child.cid), resolveTranscriptPath(child));
++        this.readers.set(child.cid, reader);
++      }
++      reader.poll();
++      const summary = summarizeTelemetry(reader.state, now);
++      views.push({
++        cid: child.cid,
++        prompt: child.prompt || summary.firstPrompt || null,
++        model: child.model ?? summary.model ?? null,
++        startedAt: child.firstTs ?? summary.firstEventAt ?? summary.turn.start,
++        summary,
++      });
++    }
++    for (const cid of [...this.readers.keys()]) if (!seen.has(cid)) this.readers.delete(cid);
++    const rank = (v: AgentView) => (v.summary.activity.kind === 'idle' ? 1 : 0);
++    return views.sort((a, b) => rank(a) - rank(b) || (b.startedAt ?? 0) - (a.startedAt ?? 0));
++  }
++
++  reset(): void {
++    this.readers.clear();
++  }
++}
+diff --git a/src/watch/follow.ts b/src/watch/follow.ts
+new file mode 100644
+index 0000000..b09594c
+--- /dev/null
++++ b/src/watch/follow.ts
+@@ -0,0 +1,142 @@
++/**
++ * Session discovery for the sidebar: decide which agy conversation to follow.
++ *
++ * Sources (both under `<hudDir>/sessions/`):
++ *  - `<cid>.json`         written by the telemetry hook (cwd, pane, transcript)
++ *  - `<cid>.status.json`  written by the status line (live agy state)
++ */
++import * as fs from 'node:fs';
++import * as os from 'node:os';
++import * as path from 'node:path';
++import { getAntigravityConfigDir } from '../antigravity-config-dir.js';
++import { getSessionsDir, preferCompactTranscript } from '../telemetry.js';
++import type { StatusSnapshot } from '../session-status.js';
++
++export interface SessionCandidate {
++  cid: string;
++  root: string | null;
++  cwd: string | null;
++  pane: string | null;
++  transcript: string | null;
++  ts: number;
++  status: StatusSnapshot | null;
++  prompt?: string | null;
++  model?: string | null;
++  firstTs?: number | null;
++}
++
++export interface FollowOptions {
++  pane?: string | null;
++  cwd?: string | null;
++  conversation?: string | null;
++}
++
++interface HookMeta {
++  cid?: string;
++  root?: string;
++  cwd?: string;
++  pane?: string;
++  transcript?: string;
++  model?: string;
++  prompt?: string;
++  ts?: number;
++}
++
++function readJson<T>(file: string): T | null {
++  try {
++    return JSON.parse(fs.readFileSync(file, 'utf8')) as T;
++  } catch {
++    return null;
++  }
++}
++
++export function listAllSessions(sessionsDir: string = getSessionsDir()): SessionCandidate[] {
++  let names: string[];
++  try {
++    names = fs.readdirSync(sessionsDir);
++  } catch {
++    return [];
++  }
++  const map = new Map<string, SessionCandidate>();
++  const get = (cid: string): SessionCandidate => {
++    let entry = map.get(cid);
++    if (!entry) {
++      entry = { cid, root: null, cwd: null, pane: null, transcript: null, ts: 0, status: null };
++      map.set(cid, entry);
++    }
++    return entry;
++  };
++  for (const name of names) {
++    const full = path.join(sessionsDir, name);
++    if (name.endsWith('.status.json')) {
++      const status = readJson<StatusSnapshot>(full);
++      if (!status?.cid) continue;
++      const entry = get(status.cid);
++      entry.status = status;
++      entry.cwd = entry.cwd ?? status.cwd;
++      entry.pane = entry.pane ?? status.pane;
++      entry.transcript = entry.transcript ?? status.transcriptPath;
++      entry.ts = Math.max(entry.ts, status.ts ?? 0);
++    } else if (name.endsWith('.json') && !name.endsWith('.tmp')) {
++      const meta = readJson<HookMeta>(full);
++      if (!meta?.cid) continue;
++      const entry = get(meta.cid);
++      entry.root = meta.root ?? null;
++      if (meta.cwd) entry.cwd = meta.cwd;
++      if (meta.pane) entry.pane = meta.pane;
++      if (meta.transcript) entry.transcript = meta.transcript;
++      if (meta.model) entry.model = meta.model;
++      if (meta.prompt) entry.prompt = meta.prompt.replace(/\s+/g, ' ').trim();
++      entry.ts = Math.max(entry.ts, meta.ts ?? 0);
++    }
++  }
++  return [...map.values()];
++}
++
++/** Root (non-subagent) conversations. */
++export function listSessions(sessionsDir: string = getSessionsDir()): SessionCandidate[] {
++  return listAllSessions(sessionsDir).filter((s) => !s.root || s.root === s.cid);
++}
++
++export function listChildren(all: SessionCandidate[], rootCid: string): SessionCandidate[] {
++  return all.filter((s) => s.root === rootCid && s.cid !== rootCid);
++}
++
++function newest(list: SessionCandidate[]): SessionCandidate | null {
++  return list.reduce<SessionCandidate | null>((best, s) => (!best || s.ts > best.ts ? s : best), null);
++}
++
++function sameOrNested(a: string, b: string): boolean {
++  const na = path.resolve(a);
++  const nb = path.resolve(b);
++  return na === nb || na.startsWith(nb + path.sep) || nb.startsWith(na + path.sep);
++}
++
++export function pickSession(candidates: SessionCandidate[], opts: FollowOptions): SessionCandidate | null {
++  if (opts.conversation) {
++    return candidates.find((s) => s.cid === opts.conversation) ?? null;
++  }
++  if (opts.pane) {
++    // Interactive sessions write status snapshots; prefer them over headless
++    // `agy -p` runs launched from inside the same pane.
++    const inPane = candidates.filter((s) => s.pane === opts.pane);
++    const byPane = newest(inPane.filter((s) => s.status)) ?? newest(inPane);
++    if (byPane) return byPane;
++  }
++  if (opts.cwd) {
++    const exact = newest(candidates.filter((s) => s.cwd && path.resolve(s.cwd) === path.resolve(opts.cwd as string)));
++    if (exact) return exact;
++    const nested = newest(candidates.filter((s) => s.cwd && sameOrNested(s.cwd, opts.cwd as string)));
++    if (nested) return nested;
++    if (opts.pane) return null;
++  }
++  if (opts.pane) return null;
++  return newest(candidates);
++}
++
++export function resolveTranscriptPath(session: SessionCandidate, homeDir: string = os.homedir()): string | null {
++  const fromMeta = preferCompactTranscript(session.transcript);
++  if (fromMeta && fs.existsSync(fromMeta)) return fromMeta;
++  const guess = path.join(getAntigravityConfigDir(homeDir), 'brain', session.cid, '.system_generated', 'logs', 'transcript.jsonl');
++  return fs.existsSync(guess) ? guess : fromMeta;
++}
+diff --git a/src/watch/git.ts b/src/watch/git.ts
+new file mode 100644
+index 0000000..e7bcddb
+--- /dev/null
++++ b/src/watch/git.ts
+@@ -0,0 +1,135 @@
++/**
++ * Async git status for the sidebar Files tab. Never blocks rendering:
++ * results arrive via `refresh()` promises and are cached between calls.
++ */
++import * as fs from 'node:fs';
++import * as path from 'node:path';
++import { execFile } from 'node:child_process';
++
++export interface GitFileInfo {
++  status: string; // porcelain XY collapsed: 'M', 'A', 'D', 'R', '?', 'U'
++  added: number | null;
++  removed: number | null;
++  repo: string;
++}
++
++const repoRootCache = new Map<string, string | null>();
++
++export function findRepoRoot(start: string): string | null {
++  let dir = start;
++  try {
++    if (!fs.statSync(dir).isDirectory()) dir = path.dirname(dir);
++  } catch {
++    dir = path.dirname(dir);
++  }
++  const visited: string[] = [];
++  let found: string | null = null;
++  for (let i = 0; i < 40; i += 1) {
++    if (repoRootCache.has(dir)) {
++      found = repoRootCache.get(dir) ?? null;
++      break;
++    }
++    visited.push(dir);
++    if (fs.existsSync(path.join(dir, '.git'))) {
++      found = dir;
++      break;
++    }
++    const parent = path.dirname(dir);
++    if (parent === dir) break;
++    dir = parent;
++  }
++  for (const v of visited) repoRootCache.set(v, found);
++  return found;
++}
++
++function run(args: string[], cwd: string, timeout = 2000): Promise<string> {
++  return new Promise((resolve) => {
++    execFile('git', args, { cwd, timeout, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8' }, (error, stdout) => {
++      resolve(error && !stdout ? '' : stdout);
++    });
++  });
++}
++
++export function gitRun(args: string[], cwd: string, timeout = 2000): Promise<string> {
++  return run(args, cwd, timeout);
++}
++
++function collapseStatus(xy: string): string {
++  if (xy === '??') return '?';
++  if (xy.includes('U')) return 'U';
++  const c = xy[0] !== ' ' ? xy[0] : xy[1];
++  return c === 'T' ? 'M' : c;
++}
++
++export async function readRepoStatus(repo: string): Promise<Map<string, GitFileInfo>> {
++  const result = new Map<string, GitFileInfo>();
++  const [status, numstat] = await Promise.all([
++    run(['status', '--porcelain=v1', '-z', '--untracked-files=all'], repo),
++    run(['diff', '--numstat', '-z', 'HEAD'], repo),
++  ]);
++  const parts = status.split('\0');
++  for (let i = 0; i < parts.length; i += 1) {
++    const entry = parts[i];
++    if (entry.length < 4) continue;
++    const xy = entry.slice(0, 2);
++    const file = entry.slice(3);
++    if (xy[0] === 'R' || xy[0] === 'C') i += 1; // skip rename source
++    result.set(path.join(repo, file), { status: collapseStatus(xy), added: null, removed: null, repo });
++  }
++  // numstat -z: "added\tremoved\tpath\0" (renames: "a\tr\t\0src\0dst\0")
++  const ns = numstat.split('\0');
++  for (let i = 0; i < ns.length; i += 1) {
++    const m = /^(\d+|-)\t(\d+|-)\t(.*)$/.exec(ns[i]);
++    if (!m) continue;
++    let file = m[3];
++    if (!file) {
++      file = ns[i + 2] ?? '';
++      i += 2;
++    }
++    const abs = path.join(repo, file);
++    const info = result.get(abs) ?? { status: 'M', added: null, removed: null, repo };
++    info.added = m[1] === '-' ? null : Number(m[1]);
++    info.removed = m[2] === '-' ? null : Number(m[2]);
++    result.set(abs, info);
++  }
++  return result;
++}
++
++export class GitTracker {
++  info = new Map<string, GitFileInfo>();
++  cwdRepo: string | null = null;
++  private inflight: Promise<boolean> | null = null;
++  private lastRun = 0;
++
++  /** Refresh status for repos containing `files` (+ the cwd repo). Throttled. */
++  async refresh(files: string[], cwd: string | null, force = false, minIntervalMs = 4000): Promise<boolean> {
++    const now = Date.now();
++    if (this.inflight) return force ? this.inflight.then(() => this.refresh(files, cwd, true, minIntervalMs)) : false;
++    if (!force && now - this.lastRun < minIntervalMs) return false;
++    this.lastRun = now;
++    this.inflight = this.run(files, cwd);
++    try {
++      return await this.inflight;
++    } finally {
++      this.inflight = null;
++    }
++  }
++
++  private async run(files: string[], cwd: string | null): Promise<boolean> {
++    {
++      const repos = new Set<string>();
++      this.cwdRepo = cwd ? findRepoRoot(cwd) : null;
++      if (this.cwdRepo) repos.add(this.cwdRepo);
++      for (const f of files) {
++        const r = findRepoRoot(f);
++        if (r) repos.add(r);
++        if (repos.size >= 6) break;
++      }
++      const maps = await Promise.all([...repos].map((r) => readRepoStatus(r)));
++      const next = new Map<string, GitFileInfo>();
++      for (const m of maps) for (const [k, v] of m) next.set(k, v);
++      this.info = next;
++      return true;
++    }
++  }
++}
+diff --git a/src/watch/index.ts b/src/watch/index.ts
+new file mode 100644
+index 0000000..5068035
+--- /dev/null
++++ b/src/watch/index.ts
+@@ -0,0 +1,430 @@
++#!/usr/bin/env node
++/**
++ * agy-hud watch: a live, interactive sidebar for agy.
++ *
++ *   node dist/watch/index.js [--pane %3] [--cwd DIR] [--conversation ID]
++ *                            [--tab overview|files|agents] [--interval 1000]
++ *                            [--once [--width 52 --height 30]]
++ *
++ * Keys: 1/2/3 or Tab switch tabs · j/k ↑/↓ move/scroll · Enter open ·
++ *       Esc/h/← back · d diff/file · w wrap · space/b page · g/G top/bottom ·
++ *       r refresh · q quit
++ */
++import * as fs from 'node:fs';
++import { execFileSync } from 'node:child_process';
++import { fileURLToPath } from 'node:url';
++import { realpathSync } from 'node:fs';
++import { loadConfig } from '../config.js';
++import { TelemetryReader, getEventsPath, getSessionsDir, getTelemetryDataDir, summarizeTelemetry } from '../telemetry.js';
++import {
++  listAllSessions,
++  listChildren,
++  pickSession,
++  resolveTranscriptPath,
++  type FollowOptions,
++  type SessionCandidate,
++} from './follow.js';
++import { renderFrame, type FileRow, type QuotaRow, type WatchModel, type WatchPreview, type WatchSession, type WatchTab } from './render.js';
++import { GitTracker, findRepoRoot } from './git.js';
++import * as path from 'node:path';
++import { AgentTracker, type AgentView } from './agents.js';
++import { readDiffPreview, readFilePreview, type PreviewDoc } from './preview.js';
++import type { StatusSnapshot } from '../session-status.js';
++
++interface WatchArgs extends FollowOptions {
++  interval: number;
++  once: boolean;
++  width: number | null;
++  height: number | null;
++  tab: WatchTab;
++}
++
++const TABS: WatchTab[] = ['overview', 'files', 'agents'];
++
++export function parseWatchArgs(argv: string[]): WatchArgs {
++  const args: WatchArgs = { interval: 1000, once: false, width: null, height: null, tab: 'overview' };
++  for (let i = 0; i < argv.length; i += 1) {
++    const a = argv[i];
++    const next = () => argv[++i];
++    if (a === '--pane') args.pane = next() || null;
++    else if (a === '--cwd') args.cwd = next() || null;
++    else if (a === '--conversation' || a === '-c') args.conversation = next() || null;
++    else if (a === '--interval') args.interval = Math.max(250, Number(next()) || 1000);
++    else if (a === '--once') args.once = true;
++    else if (a === '--width') args.width = Number(next()) || null;
++    else if (a === '--height') args.height = Number(next()) || null;
++    else if (a === '--tab') {
++      const t = next() as WatchTab;
++      if (TABS.includes(t)) args.tab = t;
++    }
++  }
++  return args;
++}
++
++function toWatchSession(c: SessionCandidate): WatchSession {
++  const st = c.status;
++  return {
++    cid: c.cid,
++    cwd: c.cwd,
++    pane: c.pane,
++    title: st?.title ?? null,
++    model: st?.model ?? null,
++    agentState: st?.agentState ?? null,
++    confirmPending: st?.confirmPending === true,
++    contextUsedTokens: st?.contextUsedTokens ?? null,
++    contextWindowSize: st?.contextWindowSize ?? null,
++    contextPercent: st?.contextPercent ?? null,
++    statusTs: st?.ts ?? null,
++  };
++}
++
++const POOL_NAMES: Record<string, string> = { '3p': 'Claude', gemini: 'Gemini' };
++
++export function buildQuotaRows(status: StatusSnapshot | null, now: number): QuotaRow[] {
++  const quota = status?.quota;
++  if (!quota || typeof quota !== 'object') return [];
++  const model = (status?.model ?? '').toLowerCase();
++  const currentPool = /gemini/.test(model) ? 'gemini' : model ? '3p' : null;
++  const drift = status?.ts ? Math.max(0, (now - status.ts) / 1000) : 0;
++  const rows: QuotaRow[] = [];
++  for (const [id, value] of Object.entries(quota)) {
++    if (!value || value.disabled) continue;
++    const frac = value.remaining_fraction;
++    if (typeof frac !== 'number' || !Number.isFinite(frac)) continue;
++    const m = /^(.*?)[-_](5h|weekly|week|7d|daily|1d)$/i.exec(id);
++    const poolId = m ? m[1] : id;
++    const windowId = m ? m[2].toLowerCase() : '';
++    const window = windowId === 'weekly' || windowId === 'week' ? '7d' : windowId === 'daily' ? '1d' : windowId || id;
++    let reset = typeof value.reset_in_seconds === 'number' ? value.reset_in_seconds : null;
++    if (reset === null && value.reset_time) {
++      const ms = Date.parse(value.reset_time);
++      if (Number.isFinite(ms)) reset = Math.max(0, (ms - now) / 1000);
++    } else if (reset !== null) {
++      reset = Math.max(0, reset - drift);
++    }
++    rows.push({
++      pool: POOL_NAMES[poolId.toLowerCase()] ?? poolId,
++      window,
++      remaining: Math.max(0, Math.min(100, frac * 100)),
++      resetInSeconds: reset,
++      current: currentPool !== null && poolId.toLowerCase() === currentPool,
++    });
++  }
++  return rows;
++}
++
++export function buildFileRows(touched: string[], git: GitTracker, cwd: string | null = null): FileRow[] {
++  const rows: FileRow[] = [];
++  const seen = new Set<string>();
++  const display = (file: string): string => {
++    if (cwd && file.startsWith(`${cwd}/`)) return file.slice(cwd.length + 1);
++    const repo = git.info.get(file)?.repo ?? findRepoRoot(file);
++    if (repo && file.startsWith(`${repo}/`)) return `${path.basename(repo)}/${file.slice(repo.length + 1)}`;
++    const home = process.env.HOME;
++    return home && file.startsWith(home) ? `~${file.slice(home.length)}` : file;
++  };
++  for (const file of touched) {
++    if (seen.has(file)) continue;
++    seen.add(file);
++    const info = git.info.get(file);
++    if (!info && !fs.existsSync(file)) continue; // deleted temp files etc.
++    rows.push({ path: file, display: display(file), touched: true, status: info?.status ?? null, added: info?.added ?? null, removed: info?.removed ?? null });
++  }
++  if (git.cwdRepo) {
++    const others = [...git.info.entries()]
++      .filter(([file, info]) => !seen.has(file) && info.repo === git.cwdRepo)
++      .sort((a, b) => a[0].localeCompare(b[0]));
++    for (const [file, info] of others) {
++      rows.push({ path: file, display: display(file), touched: false, status: info.status, added: info.added, removed: info.removed });
++    }
++  }
++  return rows;
++}
++
++function followLabel(args: WatchArgs): string {
++  if (args.conversation) return `conv ${args.conversation.slice(0, 8)}`;
++  if (args.pane) return `pane ${args.pane}`;
++  if (args.cwd) {
++    const home = process.env.HOME;
++    return `cwd ${home && args.cwd.startsWith(home) ? `~${args.cwd.slice(home.length)}` : args.cwd}`;
++  }
++  return 'latest';
++}
++
++function paneAlive(pane: string): boolean {
++  try {
++    execFileSync('tmux', ['display-message', '-p', '-t', pane, '#{pane_id}'], {
++      timeout: 1000,
++      stdio: ['ignore', 'pipe', 'ignore'],
++    });
++    return true;
++  } catch {
++    return false;
++  }
++}
++
++export async function runWatch(argv: string[] = process.argv.slice(2)): Promise<void> {
++  const args = parseWatchArgs(argv);
++  const config = await loadConfig();
++  const lang: 'en' | 'zh' = String(config.language).startsWith('zh') ? 'zh' : 'en';
++
++  let current: SessionCandidate | null = null;
++  let children: SessionCandidate[] = [];
++  let reader: TelemetryReader | null = null;
++  let lastFollowCheck = 0;
++  const git = new GitTracker();
++  const agentTracker = new AgentTracker();
++  let agents: AgentView[] = [];
++  let files: FileRow[] = [];
++
++  const ui: { tab: WatchTab; selected: Record<WatchTab, number>; preview: WatchPreview | null; fileMode: 'diff' | 'file'; previewFile: string | null } = {
++    tab: args.tab,
++    selected: { overview: 0, files: 0, agents: 0 },
++    preview: null,
++    fileMode: 'diff',
++    previewFile: null,
++  };
++
++  let draw: () => void = () => {};
++
++  const refreshFollow = (now: number) => {
++    if (now - lastFollowCheck < 2000 && current) return;
++    lastFollowCheck = now;
++    const all = listAllSessions();
++    const roots = all.filter((s) => !s.root || s.root === s.cid);
++    const picked = pickSession(roots, args);
++    if (!picked) {
++      current = null;
++      reader = null;
++      children = [];
++      return;
++    }
++    if (!current || picked.cid !== current.cid || !reader) {
++      reader = new TelemetryReader(getEventsPath(picked.cid), resolveTranscriptPath(picked));
++      agentTracker.reset();
++      ui.preview = null;
++    } else if (reader.transcript.path === null) {
++      const t = resolveTranscriptPath(picked);
++      if (t) reader = new TelemetryReader(getEventsPath(picked.cid), t);
++    }
++    current = picked;
++    children = listChildren(all, picked.cid);
++  };
++
++  const loadFilePreview = async (file: string, mode: 'diff' | 'file'): Promise<PreviewDoc> => {
++    if (mode === 'diff') {
++      const diff = await readDiffPreview(file);
++      if (diff) return diff;
++    }
++    return readFilePreview(file);
++  };
++
++  const openFile = (file: string, keepScroll = false) => {
++    ui.previewFile = file;
++    void loadFilePreview(file, ui.fileMode).then((doc) => {
++      if (ui.previewFile !== file) return;
++      const prev = ui.preview;
++      ui.preview = {
++        type: 'file',
++        doc,
++        scroll: keepScroll && prev?.type === 'file' ? prev.scroll : 0,
++        wrap: prev?.type === 'file' ? prev.wrap : false,
++      };
++      draw();
++    });
++  };
++
++  let lastPreviewRefresh = 0;
++  const buildModel = (now: number): WatchModel => {
++    refreshFollow(now);
++    reader?.poll();
++    const summary = reader ? summarizeTelemetry(reader.state, now) : null;
++    agents = agentTracker.update(children, now);
++    files = buildFileRows(summary?.files ?? [], git, current?.cwd ?? null);
++    void git.refresh(summary?.files ?? [], current?.cwd ?? null).then((changed) => {
++      if (changed) draw();
++    });
++    if (ui.preview?.type === 'file' && ui.previewFile && now - lastPreviewRefresh > 3000) {
++      lastPreviewRefresh = now;
++      openFile(ui.previewFile, true);
++    }
++    const count = ui.tab === 'files' ? files.length : ui.tab === 'agents' ? agents.length : 0;
++    ui.selected[ui.tab] = Math.max(0, Math.min(ui.selected[ui.tab], Math.max(0, count - 1)));
++    return {
++      session: current ? toWatchSession(current) : null,
++      summary,
++      followLabel: followLabel(args),
++      lang,
++      cacheTtlSeconds: config.display.promptCacheTtlSeconds || 300,
++      contextWindowCap: config.display.contextWindowCap,
++      tab: ui.tab,
++      selected: ui.selected[ui.tab],
++      files,
++      agents,
++      quota: buildQuotaRows(current?.status ?? null, now),
++      preview: ui.preview,
++    };
++  };
++
++  if (args.once) {
++    const now = Date.now();
++    const first = buildModel(now);
++    await git.refresh(first.summary?.files ?? [], first.session?.cwd ?? null, true).catch(() => false);
++    const model = buildModel(Date.now());
++    const frame = renderFrame(model, args.width ?? process.stdout.columns ?? 52, args.height ?? process.stdout.rows ?? 30, now);
++    process.stdout.write(`${frame.join('\n')}\n`);
++    return;
++  }
++
++  const out = process.stdout;
++  out.write('\x1b[?1049h\x1b[?25l');
++  let closed = false;
++  const cleanup = () => {
++    if (closed) return;
++    closed = true;
++    out.write('\x1b[?25h\x1b[?1049l');
++    if (process.stdin.isTTY) {
++      try { process.stdin.setRawMode(false); } catch { /* ignore */ }
++    }
++  };
++  const quit = (code = 0) => {
++    cleanup();
++    process.exit(code);
++  };
++  process.on('SIGINT', () => quit(0));
++  process.on('SIGTERM', () => quit(0));
++  process.on('SIGHUP', () => quit(0));
++  process.on('exit', cleanup);
++
++  const pageRows = () => Math.max(1, (out.rows || 30) - 6);
++  const listCount = () => (ui.tab === 'files' ? files.length : ui.tab === 'agents' ? agents.length : 0);
++
++  const handleKey = (key: string) => {
++    if (ui.preview) {
++      const p = ui.preview;
++      switch (key) {
++        case 'q': case '\x1b': case 'h': case '\x1b[D': case '\x7f': ui.preview = null; ui.previewFile = null; break;
++        case 'j': case '\x1b[B': p.scroll += 1; break;
++        case 'k': case '\x1b[A': p.scroll = Math.max(0, p.scroll - 1); break;
++        case ' ': case '\x1b[6~': case 'f': p.scroll += pageRows(); break;
++        case 'b': case '\x1b[5~': p.scroll = Math.max(0, p.scroll - pageRows()); break;
++        case 'g': p.scroll = 0; break;
++        case 'G': p.scroll = Number.MAX_SAFE_INTEGER; break;
++        case 'w': p.wrap = !p.wrap; p.scroll = 0; break;
++        case 'd':
++          if (p.type === 'file' && ui.previewFile) {
++            ui.fileMode = ui.fileMode === 'diff' ? 'file' : 'diff';
++            openFile(ui.previewFile);
++          }
++          break;
++        case '\x03': quit(0); break;
++        default: break;
++      }
++      draw();
++      return;
++    }
++    switch (key) {
++      case 'q': case '\x03': quit(0); break;
++      case '1': ui.tab = 'overview'; break;
++      case '2': ui.tab = 'files'; break;
++      case '3': ui.tab = 'agents'; break;
++      case '\t': ui.tab = TABS[(TABS.indexOf(ui.tab) + 1) % TABS.length]; break;
++      case '\x1b[Z': ui.tab = TABS[(TABS.indexOf(ui.tab) + TABS.length - 1) % TABS.length]; break;
++      case 'j': case '\x1b[B': ui.selected[ui.tab] = Math.min(listCount() - 1, ui.selected[ui.tab] + 1); break;
++      case 'k': case '\x1b[A': ui.selected[ui.tab] = Math.max(0, ui.selected[ui.tab] - 1); break;
++      case 'g': ui.selected[ui.tab] = 0; break;
++      case 'G': ui.selected[ui.tab] = Math.max(0, listCount() - 1); break;
++      case '\r': case '\n': case 'l': case '\x1b[C':
++        if (ui.tab === 'files' && files[ui.selected.files]) {
++          ui.fileMode = 'diff';
++          openFile(files[ui.selected.files].path);
++        } else if (ui.tab === 'agents' && agents[ui.selected.agents]) {
++          ui.preview = { type: 'agent', cid: agents[ui.selected.agents].cid, scroll: 0, wrap: true };
++        } else if (ui.tab === 'overview') {
++          ui.tab = 'files';
++        }
++        break;
++      case 'r':
++        lastFollowCheck = 0;
++        reader = null;
++        current = null;
++        void git.refresh([], null, true);
++        break;
++      default: break;
++    }
++    if (ui.selected[ui.tab] < 0) ui.selected[ui.tab] = 0;
++    draw();
++  };
++
++  if (process.stdin.isTTY) {
++    process.stdin.setRawMode(true);
++    process.stdin.resume();
++    process.stdin.on('data', (buf: Buffer) => {
++      const data = buf.toString();
++      // Split bursts into individual keys (escape sequences stay together).
++      const keys = data.match(/\x1b\[[0-9;]*[A-Za-z~]|\x1b|[\s\S]/g) ?? [];
++      for (const key of keys) handleKey(key);
++    });
++  }
++
++  let lastPaneCheck = 0;
++  let drawing = false;
++  draw = () => {
++    if (drawing) return;
++    drawing = true;
++    try {
++      const now = Date.now();
++      if (args.pane && process.env.TMUX && now - lastPaneCheck > 5000) {
++        lastPaneCheck = now;
++        if (!paneAlive(args.pane)) quit(0);
++      }
++      let frame: string[];
++      try {
++        frame = renderFrame(buildModel(now), out.columns || 52, out.rows || 30, now);
++      } catch (error) {
++        frame = [`agy-hud watch error: ${error instanceof Error ? error.message : String(error)}`];
++      }
++      out.write(`\x1b[H${frame.map((l) => `${l}\x1b[K`).join('\n')}\x1b[J`);
++    } finally {
++      drawing = false;
++    }
++  };
++
++  let pending: NodeJS.Timeout | null = null;
++  const schedule = () => {
++    if (pending) return;
++    pending = setTimeout(() => {
++      pending = null;
++      draw();
++    }, 80);
++  };
++
++  for (const dir of [getSessionsDir(), `${getTelemetryDataDir()}/events`]) {
++    try {
++      fs.mkdirSync(dir, { recursive: true });
++      fs.watch(dir, { persistent: false }, () => schedule());
++    } catch {
++      // polling still works
++    }
++  }
++  out.on('resize', () => draw());
++  draw();
++  setInterval(draw, args.interval);
++}
++
++const scriptPath = fileURLToPath(import.meta.url);
++const argvPath = process.argv[1];
++const isSamePath = (a: string, b: string): boolean => {
++  try {
++    return realpathSync(a) === realpathSync(b);
++  } catch {
++    return a === b;
++  }
++};
++if (argvPath && isSamePath(argvPath, scriptPath)) {
++  void runWatch().catch((error) => {
++    process.stdout.write('\x1b[?25h\x1b[?1049l');
++    console.error('agy-hud watch:', error instanceof Error ? error.message : error);
++    process.exit(1);
++  });
++}
+diff --git a/src/watch/preview.ts b/src/watch/preview.ts
+new file mode 100644
+index 0000000..4f81b84
+--- /dev/null
++++ b/src/watch/preview.ts
+@@ -0,0 +1,114 @@
++/**
++ * Preview content for the sidebar: file content (with line numbers) or a
++ * colorized git diff. Produces raw lines; the renderer handles width/scroll.
++ */
++import * as fs from 'node:fs';
++import * as path from 'node:path';
++import { findRepoRoot, gitRun } from './git.js';
++
++export interface PreviewDoc {
++  title: string;
++  kind: 'file' | 'diff' | 'text';
++  lines: string[];
++  note?: string;
++}
++
++const MAX_FILE_BYTES = 512 * 1024;
++const MAX_LINES = 5000;
++
++const ESC = '\x1b[';
++const RESET = `${ESC}0m`;
++const dim = (s: string) => `${ESC}2m${s}${RESET}`;
++
++function expandTabs(line: string): string {
++  return line.replace(/\t/g, '  ').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '');
++}
++
++export function readFilePreview(file: string): PreviewDoc {
++  const title = file;
++  let stat: fs.Stats;
++  try {
++    stat = fs.statSync(file);
++  } catch {
++    return { title, kind: 'text', lines: [dim('(file does not exist: deleted or moved)')] };
++  }
++  if (stat.isDirectory()) return { title, kind: 'text', lines: [dim('(directory)')] };
++  const fd = fs.openSync(file, 'r');
++  let buf: Buffer;
++  try {
++    const len = Math.min(stat.size, MAX_FILE_BYTES);
++    buf = Buffer.alloc(len);
++    fs.readSync(fd, buf, 0, len, 0);
++  } finally {
++    fs.closeSync(fd);
++  }
++  if (buf.includes(0)) return { title, kind: 'text', lines: [dim(`(binary file, ${stat.size} bytes)`)] };
++  const raw = buf.toString('utf8').split('\n');
++  if (raw.length > 1 && raw[raw.length - 1] === '') raw.pop();
++  const shown = raw.slice(0, MAX_LINES);
++  const numWidth = String(shown.length).length;
++  const lines = shown.map((l, i) => `${dim(String(i + 1).padStart(numWidth))} ${expandTabs(l)}`);
++  const truncated = stat.size > MAX_FILE_BYTES || raw.length > MAX_LINES;
++  return { title, kind: 'file', lines, note: truncated ? 'truncated' : undefined };
++}
++
++export function colorizeDiff(text: string): string[] {
++  const out: string[] = [];
++  for (const line of text.split('\n')) {
++    if (
++      line.startsWith('diff --git') || line.startsWith('index ') || line.startsWith('--- ') || line.startsWith('+++ ')
++      || line.startsWith('new file mode') || line.startsWith('deleted file mode') || line.startsWith('similarity index')
++      || line.startsWith('old mode') || line.startsWith('new mode')
++    ) {
++      continue;
++    }
++    const l = expandTabs(line);
++    if (l.startsWith('@@')) out.push(`${ESC}36m${l}${RESET}`);
++    else if (l.startsWith('+')) out.push(`${ESC}32m${l}${RESET}`);
++    else if (l.startsWith('-')) out.push(`${ESC}31m${l}${RESET}`);
++    else out.push(l);
++  }
++  while (out.length > 0 && out[out.length - 1] === '') out.pop();
++  return out;
++}
++
++export async function readDiffPreview(file: string): Promise<PreviewDoc | null> {
++  const repo = findRepoRoot(file);
++  if (!repo) return null;
++  const rel = path.relative(repo, file);
++  let diff = await gitRun(['diff', '--no-color', '--no-ext-diff', 'HEAD', '--', rel], repo);
++  if (!diff.trim()) {
++    // Untracked files have no HEAD diff; show them as all-added.
++    const untracked = await gitRun(['ls-files', '--others', '--exclude-standard', '--', rel], repo);
++    if (!untracked.trim()) return null;
++    diff = await gitRun(['diff', '--no-color', '--no-index', '--', '/dev/null', rel], repo);
++  }
++  const lines = colorizeDiff(diff).slice(0, MAX_LINES);
++  if (lines.length === 0) return null;
++  return { title: file, kind: 'diff', lines };
++}
++
++/** Soft-wrap plain/ANSI lines to `width` cells (simple, ANSI-aware). */
++export function wrapLines(lines: string[], width: number, measure: (s: string) => number, cut: (s: string, w: number) => string): string[] {
++  if (width <= 4) return lines;
++  const out: string[] = [];
++  for (const line of lines) {
++    if (measure(line) <= width) {
++      out.push(line);
++      continue;
++    }
++    // Strip ANSI for wrapping long lines; keep it simple and readable.
++    // eslint-disable-next-line no-control-regex
++    let rest = line.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
++    let first = true;
++    while (rest.length > 0) {
++      const chunk = cut(rest, first ? width : width - 2);
++      const plainChunk = chunk.endsWith('…\x1b[0m') ? chunk.slice(0, -('…\x1b[0m'.length)) : chunk;
++      const take = plainChunk.length > 0 ? plainChunk.length : 1;
++      out.push(first ? rest.slice(0, take) : `  ${rest.slice(0, take)}`);
++      rest = rest.slice(take);
++      first = false;
++    }
++  }
++  return out;
++}
+diff --git a/src/watch/render.ts b/src/watch/render.ts
+new file mode 100644
+index 0000000..88fbc1e
+--- /dev/null
++++ b/src/watch/render.ts
+@@ -0,0 +1,697 @@
++/**
++ * Pure frame renderer for the live sidebar (`agy-hud watch`).
++ *
++ * Tabs: Overview (state, context, quota, speed, time, compact activity),
++ * Files (agent-touched + changed files with git stats, file/diff preview),
++ * Agents (subagents of the followed conversation, with details).
++ */
++import * as path from 'node:path';
++import type { TelemetrySummary, TimelineItem } from '../telemetry.js';
++import { codePointCellWidth } from '../render/width.js';
++import { formatTps } from '../render/lines/speed.js';
++import type { PreviewDoc } from './preview.js';
++import { wrapLines } from './preview.js';
++import type { AgentView } from './agents.js';
++
++export type WatchTab = 'overview' | 'files' | 'agents';
++
++export interface WatchSession {
++  cid: string;
++  cwd: string | null;
++  pane: string | null;
++  title: string | null;
++  model: string | null;
++  agentState: string | null;
++  confirmPending: boolean;
++  contextUsedTokens: number | null;
++  contextWindowSize: number | null;
++  contextPercent: number | null;
++  statusTs: number | null;
++}
++
++export interface FileRow {
++  path: string;
++  display?: string;
++  touched: boolean;
++  status: string | null;
++  added: number | null;
++  removed: number | null;
++}
++
++export interface QuotaRow {
++  pool: string;
++  window: string;
++  remaining: number;
++  resetInSeconds: number | null;
++  current: boolean;
++}
++
++export interface WatchPreview {
++  type: 'file' | 'agent';
++  doc?: PreviewDoc;
++  cid?: string;
++  scroll: number;
++  wrap: boolean;
++}
++
++export interface WatchModel {
++  session: WatchSession | null;
++  summary: TelemetrySummary | null;
++  followLabel: string;
++  lang: 'en' | 'zh';
++  cacheTtlSeconds: number;
++  contextWindowCap?: number | null;
++  tab?: WatchTab;
++  selected?: number;
++  files?: FileRow[];
++  agents?: AgentView[];
++  quota?: QuotaRow[];
++  preview?: WatchPreview | null;
++}
++
++const ESC = '\x1b[';
++const RESET = `${ESC}0m`;
++const c = {
++  bold: (s: string) => `${ESC}1m${s}${RESET}`,
++  dim: (s: string) => `${ESC}2m${s}${RESET}`,
++  inv: (s: string) => `${ESC}7m${s}${RESET}`,
++  red: (s: string) => `${ESC}31m${s}${RESET}`,
++  green: (s: string) => `${ESC}32m${s}${RESET}`,
++  yellow: (s: string) => `${ESC}33m${s}${RESET}`,
++  blue: (s: string) => `${ESC}34m${s}${RESET}`,
++  magenta: (s: string) => `${ESC}35m${s}${RESET}`,
++  cyan: (s: string) => `${ESC}36m${s}${RESET}`,
++};
++
++const TEXT = {
++  en: {
++    waiting: 'waiting for an agy session…',
++    hint: 'start agy in this pane / directory',
++    generating: 'generating',
++    tool: 'running',
++    idle: 'idle',
++    background: 'background tasks',
++    working: 'working',
++    lastActivity: 'last activity',
++    ago: 'ago',
++    noHooks: 'no hook timing yet: restart agy',
++    confirm: 'waiting for your confirmation',
++    cacheCold: 'cache cold',
++    model: 'Model',
++    ctx: 'Ctx',
++    quota: 'Quota',
++    cache: 'Cache',
++    speed: 'Speed',
++    time: 'Time',
++    turn: 'Turn',
++    agents: 'Agents',
++    activity: 'Activity',
++    files: 'Files',
++    overview: 'Overview',
++    hit: 'hit',
++    miss: 'miss',
++    calls: 'calls',
++    out: 'out',
++    running: 'running',
++    done: 'done',
++    noFiles: 'no file changes yet',
++    noAgents: 'no subagents in this conversation',
++    other: 'other changes',
++    prompt: 'Task',
++    keysOverview: '1-3 tabs · q quit',
++    keysList: 'j/k move · ⏎ open · 1-3 · q',
++    keysFile: 'j/k scroll · d diff/file · w wrap · esc',
++    keysAgent: 'j/k scroll · esc back',
++  },
++  zh: {
++    waiting: '等待 agy 会话…',
++    hint: '在此 pane / 目录启动 agy',
++    generating: '生成中',
++    tool: '执行',
++    idle: '空闲',
++    background: '等后台任务',
++    working: '处理中',
++    lastActivity: '上次活动',
++    ago: '前',
++    noHooks: '暂无 hook 计时：重启 agy 生效',
++    confirm: '等你确认',
++    cacheCold: '缓存已凉',
++    model: '模型',
++    ctx: '上下文',
++    quota: '额度',
++    cache: '缓存',
++    speed: '速度',
++    time: '耗时',
++    turn: '本轮',
++    agents: '子代理',
++    activity: '最近',
++    files: '文件',
++    overview: '概览',
++    hit: '命中',
++    miss: '未命中',
++    calls: '次调用',
++    out: '输出',
++    running: '运行中',
++    done: '完成',
++    noFiles: '暂无文件改动',
++    noAgents: '本会话没有子代理',
++    other: '其他改动',
++    prompt: '任务',
++    keysOverview: '1-3 切换 · q 退出',
++    keysList: 'j/k 选择 · ⏎ 打开 · q',
++    keysFile: 'j/k 滚动 · d diff/原文 · w 换行 · esc',
++    keysAgent: 'j/k 滚动 · esc 返回',
++  },
++} as const;
++
++type Text = (typeof TEXT)['en'] | (typeof TEXT)['zh'];
++
++const LEFT_MARGIN = 1;
++const RIGHT_MARGIN = 2;
++const MAX_ACTIVITY_ROWS = 5;
++
++// ---------------------------------------------------------------------------
++// Width helpers
++// ---------------------------------------------------------------------------
++
++// eslint-disable-next-line no-control-regex
++const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
++// eslint-disable-next-line no-control-regex
++const ANSI_AT_START = /^\x1b\[[0-9;?]*[A-Za-z]/;
++
++export function displayWidth(text: string): number {
++  let width = 0;
++  for (const ch of text.replace(ANSI_RE, '')) {
++    width += codePointCellWidth(ch.codePointAt(0) ?? 0, false);
++  }
++  return width;
++}
++
++function cutToWidth(text: string, max: number, ellipsis: boolean): string {
++  let out = '';
++  let width = 0;
++  let i = 0;
++  const limit = ellipsis ? max - 1 : max;
++  while (i < text.length) {
++    if (text[i] === '\x1b') {
++      const m = ANSI_AT_START.exec(text.slice(i));
++      if (m) {
++        out += m[0];
++        i += m[0].length;
++        continue;
++      }
++    }
++    const cp = text.codePointAt(i) ?? 0;
++    const ch = String.fromCodePoint(cp);
++    const w = codePointCellWidth(cp, false);
++    if (width + w > limit) break;
++    out += ch;
++    width += w;
++    i += ch.length;
++  }
++  return ellipsis ? `${out}…${RESET}` : `${out}${RESET}`;
++}
++
++/** Truncate to `max` cells, keeping ANSI sequences intact and appending `…`. */
++export function truncateToWidth(text: string, max: number): string {
++  if (max <= 0) return '';
++  if (displayWidth(text) <= max) return text;
++  return cutToWidth(text, max, true);
++}
++
++/** Hard cut to `max` cells without an ellipsis (horizontal clipping of code). */
++function clipToWidth(text: string, max: number): string {
++  if (displayWidth(text) <= max) return text;
++  return cutToWidth(text, max, false);
++}
++
++function padRight(text: string, width: number): string {
++  const w = displayWidth(text);
++  return w >= width ? text : text + ' '.repeat(width - w);
++}
++
++/** Keep the end of a (plain) path: `…/src/watch/index.ts`. */
++export function truncateLeft(text: string, max: number): string {
++  if (max <= 1) return max === 1 ? '…' : '';
++  if (displayWidth(text) <= max) return text;
++  const chars = Array.from(text);
++  let width = 1;
++  let start = chars.length;
++  while (start > 0) {
++    const w = codePointCellWidth(chars[start - 1].codePointAt(0) ?? 0, false);
++    if (width + w > max) break;
++    width += w;
++    start -= 1;
++  }
++  return `…${chars.slice(start).join('')}`;
++}
++
++/** Left part + right-aligned part on one row of `width` cells. */
++function spread(left: string, right: string, width: number): string {
++  const rw = displayWidth(right);
++  if (rw === 0) return truncateToWidth(left, width);
++  const lmax = Math.max(0, width - rw - 1);
++  const l = truncateToWidth(left, lmax);
++  return padRight(l, lmax) + ' ' + right;
++}
++
++// ---------------------------------------------------------------------------
++// Formatting helpers
++// ---------------------------------------------------------------------------
++
++export function formatElapsed(ms: number): string {
++  const total = Math.max(0, Math.floor(ms / 1000));
++  if (total < 60) return `${total}s`;
++  const m = Math.floor(total / 60);
++  const s = total % 60;
++  if (m < 60) return `${m}m${String(s).padStart(2, '0')}s`;
++  const h = Math.floor(m / 60);
++  const rm = m % 60;
++  if (h < 24) return `${h}h${String(rm).padStart(2, '0')}m`;
++  return `${Math.floor(h / 24)}d${h % 24}h`;
++}
++
++function formatDur(ms: number): string {
++  if (ms < 10_000) return `${(ms / 1000).toFixed(1)}s`;
++  return formatElapsed(ms);
++}
++
++export function formatTokens(n: number): string {
++  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
++  if (n >= 10_000) return `${Math.round(n / 1000)}k`;
++  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
++  return String(Math.round(n));
++}
++
++function clock(ms: number): string {
++  const d = new Date(ms);
++  return [d.getHours(), d.getMinutes(), d.getSeconds()].map((v) => String(v).padStart(2, '0')).join(':');
++}
++
++const SPARK = '▁▂▃▄▅▆▇█';
++export function sparkline(values: number[], width: number): string {
++  const data = values.slice(-Math.max(1, width));
++  if (data.length === 0) return '';
++  const max = Math.max(...data);
++  if (!(max > 0)) return SPARK[0].repeat(data.length);
++  return data.map((v) => SPARK[Math.min(SPARK.length - 1, Math.max(0, Math.round((v / max) * (SPARK.length - 1))))]).join('');
++}
++
++function bar(percent: number, width: number): string {
++  const p = Math.max(0, Math.min(100, percent));
++  const filled = Math.round((p / 100) * width);
++  const colored = p >= 85 ? c.red : p >= 70 ? c.yellow : c.green;
++  return colored('█'.repeat(filled)) + c.dim('░'.repeat(Math.max(0, width - filled)));
++}
++
++function quotaColor(remaining: number): (s: string) => string {
++  return remaining < 20 ? c.red : remaining < 50 ? c.yellow : c.green;
++}
++
++function relPath(file: string, cwd: string | null): string {
++  if (cwd && path.isAbsolute(file)) {
++    const rel = path.relative(cwd, file);
++    if (rel && !rel.startsWith('..')) return rel;
++  }
++  const home = process.env.HOME;
++  return home && file.startsWith(home) ? `~${file.slice(home.length)}` : file;
++}
++
++function looksLikePath(text: string): boolean {
++  return /^(\/|~\/|\.{1,2}\/)/.test(text) || (!text.includes(' ') && text.includes('/'));
++}
++
++function section(title: string, width: number): string {
++  const head = `── ${title} `;
++  return c.dim(head + '─'.repeat(Math.max(0, width - displayWidth(head))));
++}
++
++function statusBadge(status: string | null): string {
++  switch (status) {
++    case 'M': return c.yellow('M');
++    case 'A': return c.green('A');
++    case '?': return c.green('?');
++    case 'D': return c.red('D');
++    case 'R': return c.cyan('R');
++    case 'U': return c.red('U');
++    default: return c.dim('·');
++  }
++}
++
++function fileStats(row: FileRow): string {
++  const parts: string[] = [];
++  if (row.added) parts.push(c.green(`+${row.added}`));
++  if (row.removed) parts.push(c.red(`-${row.removed}`));
++  return parts.join(' ');
++}
++
++function activityIcon(kind: string): string {
++  switch (kind) {
++    case 'generating': return c.yellow('⏳');
++    case 'tool': return c.cyan('🔧');
++    case 'idle': return c.green('✅');
++    case 'background': return c.blue('◷');
++    default: return c.dim('·');
++  }
++}
++
++function timelineRow(item: TimelineItem, width: number, cwd: string | null): string {
++  const time = c.dim(clock(item.start).slice(0, 5));
++  const dur = c.dim(formatDur(item.durMs));
++  if (item.kind === 'gen') {
++    const tokens = typeof item.tokens === 'number' ? `${formatTokens(item.tokens)} tok` : '…';
++    const tps = typeof item.tps === 'number' ? c.dim(` ${formatTps(item.tps)}/s`) : '';
++    return spread(`${time} ${c.magenta('⚡')} ${tokens}${tps}`, dur, width);
++  }
++  const name = item.error ? c.red(`✗ ${item.label}`) : c.cyan(item.label);
++  const fixed = displayWidth(`00:00 ${item.error ? '✗ ' : ''}${item.label} `);
++  const room = Math.max(1, width - fixed - displayWidth(dur) - 1);
++  const detailText = item.detail ? relPath(item.detail, cwd).replace(/\s+/g, ' ') : '';
++  const detail = detailText
++    ? ` ${c.dim(looksLikePath(detailText) ? truncateLeft(detailText, room) : truncateToWidth(detailText, room))}`
++    : '';
++  return spread(`${time} ${name}${detail}`, dur, width);
++}
++
++// ---------------------------------------------------------------------------
++// Sections
++// ---------------------------------------------------------------------------
++
++interface Ctx {
++  model: WatchModel;
++  T: Text;
++  IW: number;
++  now: number;
++}
++
++function tabBar(ctx: Ctx): string {
++  const { model, T } = ctx;
++  const tab = model.tab ?? 'overview';
++  const files = model.files?.length ?? 0;
++  const agents = model.agents ?? [];
++  const running = agents.filter((a) => a.summary.activity.kind !== 'idle').length;
++  const items: Array<[WatchTab, string]> = [
++    ['overview', `1 ${T.overview}`],
++    ['files', `2 ${T.files}${files ? ` ${files}` : ''}`],
++    ['agents', `3 ${T.agents}${agents.length ? ` ${running ? `${running}/` : ''}${agents.length}` : ''}`],
++  ];
++  return items.map(([id, label]) => (id === tab ? c.inv(c.bold(` ${label} `)) : c.dim(` ${label} `))).join(c.dim('│'));
++}
++
++function activityLine(ctx: Ctx, out: (s: string) => void): void {
++  const { model, T, now, IW } = ctx;
++  const s = model.summary;
++  const session = model.session as WatchSession;
++  const act = s?.activity;
++  const since = act?.since ?? null;
++  const elapsed = since !== null ? formatElapsed(now - since) : '';
++  if (session.confirmPending && act?.kind !== 'idle') {
++    out(c.red(`❓ ${T.confirm}`));
++  } else if (!act || act.kind === 'unknown') {
++    out(c.dim(`· ${since !== null ? `${T.lastActivity} ${elapsed} ${T.ago}` : T.noHooks}`));
++    if (since !== null && !s?.hasHookEvents) out(c.dim(`  (${T.noHooks})`));
++  } else if (act.kind === 'generating') {
++    out(c.yellow(`⏳ ${T.generating} ${elapsed}`));
++  } else if (act.kind === 'tool') {
++    const par = act.parallel && act.parallel > 1 ? ` ×${act.parallel}` : '';
++    out(c.cyan(`🔧 ${T.tool} ${act.tool ?? ''}${par} ${elapsed}`));
++    if (act.arg) {
++      const arg = relPath(act.arg, session.cwd).replace(/\s+/g, ' ');
++      out(`  ${c.dim(looksLikePath(arg) ? truncateLeft(arg, IW - 2) : arg)}`);
++    }
++  } else if (act.kind === 'idle') {
++    const idleMs = since !== null ? now - since : 0;
++    const ttl = model.cacheTtlSeconds * 1000;
++    const text = `✅ ${T.idle} ${elapsed}`;
++    if (idleMs >= ttl) out(c.dim(`${text} (${T.cacheCold})`));
++    else if (idleMs >= ttl - 60_000) out(c.yellow(text));
++    else out(c.green(text));
++  } else if (act.kind === 'background') {
++    out(c.blue(`◷ ${T.background} ${elapsed}`));
++  } else {
++    out(c.dim(`⚙ ${T.working} ${elapsed}`));
++  }
++}
++
++export function quotaLines(rows: QuotaRow[]): string[] {
++  if (rows.length === 0) return [];
++  const pools = new Map<string, QuotaRow[]>();
++  for (const r of rows) {
++    const list = pools.get(r.pool) ?? [];
++    list.push(r);
++    pools.set(r.pool, list);
++  }
++  const ordered = [...pools.entries()].sort((a, b) => Number(b[1][0].current) - Number(a[1][0].current));
++  const poolW = Math.max(...ordered.map(([p]) => displayWidth(p)));
++  return ordered.map(([pool, list]) => {
++    const current = list[0].current;
++    const sorted = list.slice().sort((a, b) => (a.window === '5h' ? -1 : b.window === '5h' ? 1 : 0));
++    const parts = sorted.map((r) => {
++      const reset = r.resetInSeconds !== null ? c.dim(` ${formatElapsed(r.resetInSeconds * 1000)}`) : '';
++      return `${r.window} ${quotaColor(r.remaining)(`${Math.round(r.remaining)}%`)}${reset}`;
++    });
++    const text = `${padRight(pool, poolW)}  ${parts.join(c.dim(' · '))}`;
++    return current ? text : c.dim(text.replace(ANSI_RE, ''));
++  });
++}
++
++function overview(ctx: Ctx, out: (s: string) => void, remaining: () => number): void {
++  const { model, T, IW, now } = ctx;
++  const s = model.summary;
++  const session = model.session as WatchSession;
++  const label = (text: string) => c.dim(padRight(text, 7));
++  const cont = ' '.repeat(7);
++
++  const modelName = session.model ?? s?.model;
++  if (modelName) out(`${label(T.model)}${modelName}`);
++
++  const cap = model.contextWindowCap ?? null;
++  const nativeSize = session.contextWindowSize ?? null;
++  const ctxSize = cap && (!nativeSize || cap < nativeSize) ? cap : nativeSize;
++  const ctxUsed = session.contextUsedTokens ?? s?.contextTokens ?? null;
++  if (ctxUsed !== null) {
++    const pct = ctxSize ? (ctxUsed / ctxSize) * 100 : session.contextPercent;
++    const barW = Math.max(4, Math.min(14, IW - 28));
++    const tail = ctxSize ? `${formatTokens(ctxUsed)}/${formatTokens(ctxSize)}` : formatTokens(ctxUsed);
++    out(`${label(T.ctx)}${pct !== null ? `${bar(pct, barW)} ` : ''}${tail}${pct !== null ? ` ${Math.round(pct)}%` : ''}`);
++  }
++
++  quotaLines(model.quota ?? []).forEach((line, i) => out(`${i === 0 ? label(T.quota) : cont}${line}`));
++
++  if (s?.cacheHit) {
++    const pct = s.cacheHit.percent;
++    const pctText = `${pct.toFixed(1)}% ${T.hit}`;
++    const colored = pct >= 70 ? c.green(pctText) : pct >= 30 ? c.yellow(pctText) : c.red(pctText);
++    let miss = '';
++    if (s.lastCacheMiss) {
++      const ago = s.lastCacheMiss.at ? ` ${formatElapsed(now - s.lastCacheMiss.at)}` : '';
++      miss = c.dim(` · ${T.miss} ${formatTokens(s.lastCacheMiss.tokens)}${ago}`);
++    }
++    out(`${label(T.cache)}${colored}${miss}`);
++  }
++
++  if (s && (s.lastTps !== null || s.avgTps !== null)) {
++    const p = s.estimated ? '~' : '';
++    const last = s.lastTps !== null ? `${p}${formatTps(s.lastTps)}` : '—';
++    const avg = s.avgTps !== null ? c.dim(` · avg ${p}${formatTps(s.avgTps)}`) : '';
++    const head = `${label(T.speed)}${c.magenta(`${last} tok/s`)}${avg}`;
++    const room = IW - displayWidth(head) - 2;
++    const spark = s.tpsHistory.length > 1 && room >= 4 ? `  ${c.magenta(sparkline(s.tpsHistory, room))}` : '';
++    out(`${head}${spark}`);
++  }
++
++  if (s?.hasHookEvents) {
++    out(`${label(T.time)}gen ${formatElapsed(s.genMs)} · tool ${formatElapsed(s.toolMs)} · idle ${formatElapsed(s.idleMs)}`);
++    const act = s.activity;
++    if (s.turn.start !== null) {
++      const turnEnd = act.kind === 'idle' || act.kind === 'background' ? (act.since ?? now) : now;
++      const parts = [`#${s.turn.index}`, `${s.turn.invocations + s.turn.tools} ${T.calls}`];
++      if (s.turn.outputTokens > 0) parts.push(`${formatTokens(s.turn.outputTokens)} ${T.out}`);
++      parts.push(formatElapsed(turnEnd - s.turn.start));
++      out(`${label(T.turn)}${parts.join(' · ')}`);
++    }
++  }
++
++  const agents = model.agents ?? [];
++  if (agents.length > 0) {
++    const running = agents.filter((a) => a.summary.activity.kind !== 'idle').length;
++    const text = running > 0
++      ? `${c.yellow(`${running} ${T.running}`)}${c.dim(` · ${agents.length - running} ${T.done}`)}`
++      : c.dim(`${agents.length} ${T.done}`);
++    out(`${label(T.agents)}${text}`);
++  }
++
++  // Compact activity: just the last few steps.
++  const recent = (s?.recent ?? []).slice().reverse();
++  const files = model.files ?? [];
++  const fileBudget = files.length > 0 ? Math.min(files.length, 4) + 1 : 0;
++  const activityRows = Math.min(MAX_ACTIVITY_ROWS, recent.length, Math.max(0, remaining() - fileBudget - 1));
++  if (activityRows > 0) {
++    out(section(T.activity, IW));
++    for (const item of recent.slice(0, activityRows)) out(timelineRow(item, IW, session.cwd));
++  }
++  const fileRows = Math.min(files.length, Math.max(0, remaining() - 1));
++  if (fileRows > 0) {
++    out(section(`${T.files} (${files.length})`, IW));
++    for (const row of files.slice(0, fileRows)) {
++      const stats = fileStats(row);
++      const name = truncateLeft(row.display ?? relPath(row.path, session.cwd), Math.max(4, IW - displayWidth(stats) - 4));
++      out(spread(`${statusBadge(row.status)} ${row.touched ? name : c.dim(name)}`, stats, IW));
++    }
++  }
++}
++
++function selectedRow(text: string, width: number): string {
++  return c.inv(padRight(text.replace(ANSI_RE, ''), width));
++}
++
++function fileList(ctx: Ctx, out: (s: string) => void, rows: number): void {
++  const { model, T, IW } = ctx;
++  const files = model.files ?? [];
++  const session = model.session as WatchSession;
++  if (files.length === 0) {
++    out(c.dim(T.noFiles));
++    return;
++  }
++  const sel = Math.min(model.selected ?? 0, files.length - 1);
++  const start = Math.max(0, Math.min(sel - Math.floor(rows / 2), files.length - rows));
++  let used = 0;
++  for (let i = start; i < files.length && used < rows; i += 1) {
++    const row = files[i];
++    const prev = files[i - 1];
++    if (!row.touched && (i === start || prev?.touched) && used < rows - 1) {
++      out(section(T.other, IW));
++      used += 1;
++    }
++    const stats = fileStats(row);
++    const name = truncateLeft(row.display ?? relPath(row.path, session.cwd), Math.max(4, IW - displayWidth(stats) - 4));
++    const line = spread(`${statusBadge(row.status)} ${row.touched ? name : c.dim(name)}`, stats, IW);
++    out(i === sel ? selectedRow(line, IW) : line);
++    used += 1;
++  }
++}
++
++function agentList(ctx: Ctx, out: (s: string) => void, rows: number): void {
++  const { model, T, IW, now } = ctx;
++  const agents = model.agents ?? [];
++  if (agents.length === 0) {
++    out(c.dim(T.noAgents));
++    return;
++  }
++  const sel = Math.min(model.selected ?? 0, agents.length - 1);
++  const perAgent = 3;
++  const visible = Math.max(1, Math.floor(rows / perAgent));
++  const start = Math.max(0, Math.min(sel - Math.floor(visible / 2), agents.length - visible));
++  for (let i = start; i < agents.length && i < start + visible; i += 1) {
++    const a = agents[i];
++    const act = a.summary.activity;
++    const since = act.since ?? null;
++    const state = act.kind === 'tool'
++      ? `${act.tool ?? 'tool'}`
++      : act.kind === 'generating' ? T.generating : act.kind === 'idle' ? T.done : act.kind;
++    const end = act.kind === 'idle' && since ? since : now;
++    const elapsed = a.startedAt ? formatElapsed(end - a.startedAt) : '';
++    const head = spread(`${activityIcon(act.kind)} ${c.bold(a.model ?? a.cid.slice(0, 8))} ${c.dim(state)}`, c.dim(elapsed), IW);
++    const prompt = `  ${c.dim(truncateToWidth((a.prompt ?? a.cid).replace(/\s+/g, ' '), IW - 2))}`;
++    const stats: string[] = [`${a.summary.invocationCount + a.summary.turn.tools} ${T.calls}`];
++    if (a.summary.turn.outputTokens) stats.push(`${formatTokens(a.summary.turn.outputTokens)} ${T.out}`);
++    if (a.summary.avgTps !== null) stats.push(`${formatTps(a.summary.avgTps)} tok/s`);
++    out(i === sel ? selectedRow(head, IW) : head);
++    out(prompt);
++    out(`  ${c.dim(stats.join(' · '))}`);
++  }
++}
++
++function previewLines(ctx: Ctx): { title: string; lines: string[]; keys: string } {
++  const { model, T, IW } = ctx;
++  const p = model.preview as WatchPreview;
++  const session = model.session as WatchSession;
++  if (p.type === 'agent') {
++    const a = (model.agents ?? []).find((x) => x.cid === p.cid);
++    if (!a) return { title: p.cid ?? '', lines: [c.dim('(agent no longer tracked)')], keys: T.keysAgent };
++    const lines: string[] = [];
++    lines.push(`${activityIcon(a.summary.activity.kind)} ${c.dim(a.cid)}`);
++    lines.push(c.dim(`${T.prompt}:`));
++    for (const l of wrapLines([(a.prompt ?? '').replace(/\s+/g, ' ')], IW - 2, displayWidth, truncateToWidth)) lines.push(`  ${l}`);
++    lines.push('');
++    const tps = a.summary.avgTps !== null ? `${formatTps(a.summary.avgTps)} tok/s` : '—';
++    lines.push(c.dim(`gen ${formatElapsed(a.summary.genMs)} · tool ${formatElapsed(a.summary.toolMs)} · ${tps}`));
++    lines.push(section(T.activity, IW));
++    for (const item of a.summary.recent.slice().reverse()) lines.push(timelineRow(item, IW, session.cwd));
++    return { title: a.model ?? a.cid, lines, keys: T.keysAgent };
++  }
++  const doc = p.doc as PreviewDoc;
++  const base = p.wrap ? wrapLines(doc.lines, IW, displayWidth, truncateToWidth) : doc.lines;
++  return {
++    title: `${doc.kind === 'diff' ? 'diff ' : ''}${relPath(doc.title, session.cwd)}${doc.note ? ` (${doc.note})` : ''}`,
++    lines: base,
++    keys: T.keysFile,
++  };
++}
++
++// ---------------------------------------------------------------------------
++// Frame
++// ---------------------------------------------------------------------------
++
++export function renderFrame(model: WatchModel, width: number, height: number, now: number = Date.now()): string[] {
++  const W = Math.max(24, width);
++  const H = Math.max(8, height);
++  const IW = Math.max(10, W - LEFT_MARGIN - RIGHT_MARGIN);
++  const T = TEXT[model.lang];
++  const pad = ' '.repeat(LEFT_MARGIN);
++  const lines: string[] = [];
++  const footerRows = 1;
++  const out = (line: string) => {
++    if (lines.length < H - footerRows) lines.push(pad + truncateToWidth(line, IW));
++  };
++  const ctx: Ctx = { model, T, IW, now };
++
++  if (!model.session) {
++    out(c.bold('agy-hud watch'));
++    out(c.dim(T.waiting));
++    out(c.dim(T.hint));
++    while (lines.length < H - footerRows) lines.push('');
++    lines.push(pad + truncateToWidth(c.dim(`${model.followLabel} · q`), IW));
++    return lines;
++  }
++
++  const session = model.session;
++  const tab = model.tab ?? 'overview';
++  const remaining = () => H - footerRows - lines.length;
++
++  out(tabBar(ctx));
++  const project = session.cwd ? path.basename(session.cwd) || session.cwd : session.cid.slice(0, 8);
++  out(`${c.bold(project)}${session.title ? c.dim(` · ${session.title}`) : ''}`);
++
++  let keys: string = T.keysOverview;
++  if (model.preview) {
++    const pv = previewLines(ctx);
++    out(c.dim('─'.repeat(IW)));
++    out(c.cyan(truncateLeft(pv.title, IW)));
++    const rows = Math.max(1, remaining());
++    const maxScroll = Math.max(0, pv.lines.length - rows);
++    const scroll = Math.max(0, Math.min(model.preview.scroll, maxScroll));
++    model.preview.scroll = scroll;
++    const clip = model.preview.wrap || model.preview.type === 'agent' ? truncateToWidth : clipToWidth;
++    for (const l of pv.lines.slice(scroll, scroll + rows)) lines.push(pad + clip(l, IW));
++    const pos = pv.lines.length > rows ? ` ${scroll + 1}-${Math.min(pv.lines.length, scroll + rows)}/${pv.lines.length}` : '';
++    keys = `${pv.keys}${pos}`;
++  } else {
++    activityLine(ctx, out);
++    out(c.dim('─'.repeat(IW)));
++    if (tab === 'overview') {
++      overview(ctx, out, remaining);
++    } else if (tab === 'files') {
++      keys = T.keysList;
++      fileList(ctx, out, Math.max(1, remaining()));
++    } else {
++      keys = T.keysList;
++      agentList(ctx, out, Math.max(1, remaining()));
++    }
++  }
++
++  while (lines.length < H - footerRows) lines.push('');
++  lines.length = H - footerRows;
++  lines.push(pad + c.dim(truncateToWidth(spread(keys, model.followLabel, IW), IW)));
++  return lines;
++}
+diff --git a/tests/telemetry.test.js b/tests/telemetry.test.js
+new file mode 100644
+index 0000000..ffcc609
+--- /dev/null
++++ b/tests/telemetry.test.js
+@@ -0,0 +1,469 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { mkdtemp, rm, writeFile, appendFile, readFile } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import path from 'node:path';
++import { execFileSync, spawnSync } from 'node:child_process';
++import { fileURLToPath } from 'node:url';
++import {
++  createTelemetryState,
++  applyHookEvent,
++  ingestEventLines,
++  ingestTranscriptLines,
++  summarizeTelemetry,
++  readAppendedLines,
++  TelemetryReader,
++  loadTelemetrySummary,
++} from '../dist/telemetry.js';
++import { formatTurnSpeed } from '../dist/render/lines/speed.js';
++import { renderPromptCacheLine } from '../dist/render/lines/prompt-cache.js';
++import { decideStopNotification } from '../dist/hooks/notify.js';
++import { sendNotification } from '../dist/notify.js';
++import { formatTitle } from '../dist/title.js';
++import { renderFrame, displayWidth, truncateLeft, sparkline, quotaLines } from '../dist/watch/render.js';
++import { pickSession } from '../dist/watch/follow.js';
++import { buildQuotaRows, buildFileRows } from '../dist/watch/index.js';
++import { colorizeDiff } from '../dist/watch/preview.js';
++
++const HUD_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
++const HOOK = path.join(HUD_DIR, 'scripts', 'hook-event.sh');
++
++function stripAnsi(str) {
++  // eslint-disable-next-line no-control-regex
++  return str.replace(/\x1b\[[0-9;]*m/g, '');
++}
++
++function planner(step, at, output, extra = {}) {
++  return JSON.stringify({
++    step_index: step,
++    source: 'MODEL',
++    type: 'PLANNER_RESPONSE',
++    status: 'DONE',
++    created_at: new Date(at).toISOString(),
++    model: 'gemini-test',
++    input_tokens: 1000,
++    cache_read_tokens: 9000,
++    output_tokens: output,
++    ...extra,
++  });
++}
++
++function generic(step, at) {
++  return JSON.stringify({ step_index: step, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: new Date(at).toISOString(), content: 'x' });
++}
++
++const T0 = Date.parse('2026-12-12T03:00:00Z');
++
++// A turn: invocation (step 1) -> run_command (step 2) -> invocation (step 3, no tools) -> Stop.
++function turnEvents(base = T0) {
++  return [
++    { t: base, e: 'PreInvocation', i: 0, k: 1 },
++    { t: base + 4000, e: 'PreToolUse', s: 2, n: 'run_command', a: 'npm test' },
++    { t: base + 9000, e: 'PostToolUse', s: 2, n: 'run_command' },
++    { t: base + 9010, e: 'PostInvocation', i: 0, k: 1 },
++    { t: base + 9020, e: 'PreInvocation', i: 1, k: 3 },
++    { t: base + 11020, e: 'PostInvocation', i: 1, k: 3 },
++    { t: base + 11030, e: 'Stop', r: 'NO_TOOL_CALL', fi: true },
++  ];
++}
++
++test('telemetry joins hook timing with planner tokens via initialNumSteps', () => {
++  const state = createTelemetryState();
++  ingestTranscriptLines(state, [
++    planner(1, T0, 400, { tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test' } }] }),
++    generic(2, T0 + 4000),
++    planner(3, T0 + 9020, 100),
++  ].join('\n'));
++  for (const ev of turnEvents()) applyHookEvent(state, ev);
++  const s = summarizeTelemetry(state, T0 + 20000);
++  assert.equal(s.hasHookEvents, true);
++  assert.equal(s.estimated, false);
++  assert.equal(s.invocationCount, 2);
++  assert.equal(s.genMs, 4000 + 2000);
++  assert.equal(s.toolMs, 5000);
++  // 400 tok / 4s = 100 tok/s; 100 tok / 2s = 50 tok/s; avg = 500 / 6s
++  assert.equal(Math.round(s.lastTps), 50);
++  assert.equal(Math.round(s.avgTps), 83);
++  assert.deepEqual(s.tpsHistory.map(Math.round), [100, 50]);
++  assert.equal(s.activity.kind, 'idle');
++  assert.equal(s.activity.since, T0 + 11030);
++  assert.equal(s.idleMs, 20000 - 11030);
++  assert.equal(s.turn.index, 1);
++  assert.equal(s.turn.outputTokens, 500);
++  assert.equal(s.topTools[0].name, 'run_command');
++  const tool = s.recent.find((r) => r.kind === 'tool');
++  assert.equal(tool.detail, 'npm test');
++  assert.equal(tool.durMs, 5000);
++});
++
++test('telemetry resolves tokens that arrive after the invocation closed', () => {
++  const state = createTelemetryState();
++  for (const ev of turnEvents()) applyHookEvent(state, ev);
++  assert.equal(summarizeTelemetry(state).avgTps, null);
++  assert.equal(state.pending.length, 2);
++  ingestTranscriptLines(state, planner(1, T0, 400) + '\n' + planner(3, T0 + 9020, 100));
++  const s = summarizeTelemetry(state, T0 + 12000);
++  assert.equal(state.pending.length, 0);
++  assert.equal(Math.round(s.avgTps), 83);
++  assert.equal(s.recent.filter((r) => r.kind === 'gen').every((r) => typeof r.tokens === 'number'), true);
++});
++
++test('telemetry live activity: generating, parallel tools, background', () => {
++  const state = createTelemetryState();
++  applyHookEvent(state, { t: T0, e: 'PreInvocation', i: 0, k: 1 });
++  let s = summarizeTelemetry(state, T0 + 3000);
++  assert.equal(s.activity.kind, 'generating');
++  assert.equal(s.genMs, 3000);
++
++  applyHookEvent(state, { t: T0 + 3000, e: 'PreToolUse', s: 2, n: 'view_file', a: '/a.ts' });
++  applyHookEvent(state, { t: T0 + 3010, e: 'PreToolUse', s: 3, n: 'run_command', a: 'ls' });
++  s = summarizeTelemetry(state, T0 + 4000);
++  assert.equal(s.activity.kind, 'tool');
++  assert.equal(s.activity.tool, 'view_file');
++  assert.equal(s.activity.parallel, 2);
++
++  applyHookEvent(state, { t: T0 + 3500, e: 'PostToolUse', s: 2, n: 'view_file' });
++  applyHookEvent(state, { t: T0 + 6000, e: 'PostToolUse', s: 3, n: 'run_command', x: true });
++  // Overlapping tools count wall-clock time once.
++  assert.equal(state.toolMs, 3000);
++  assert.equal(state.recent.at(-1).error, true);
++
++  applyHookEvent(state, { t: T0 + 7000, e: 'Stop', r: 'NO_TOOL_CALL', fi: false });
++  s = summarizeTelemetry(state, T0 + 8000);
++  assert.equal(s.activity.kind, 'background');
++
++  // Resuming after background work continues the same turn without idle time.
++  applyHookEvent(state, { t: T0 + 17000, e: 'PreInvocation', i: 0, k: 9 });
++  assert.equal(state.turnIndex, 1);
++  assert.equal(state.idleMs, 0);
++  applyHookEvent(state, { t: T0 + 18000, e: 'Stop', r: 'NO_TOOL_CALL', fi: true });
++
++  // Next user turn starts a new turn and accounts idle time.
++  applyHookEvent(state, { t: T0 + 28000, e: 'PreInvocation', i: 0, k: 12 });
++  assert.equal(state.turnIndex, 2);
++  assert.equal(state.idleMs, 10000);
++});
++
++test('telemetry ignores sub-500ms or tiny invocations for speed', () => {
++  const state = createTelemetryState();
++  ingestTranscriptLines(state, planner(1, T0, 5000) + '\n' + planner(3, T0, 5));
++  applyHookEvent(state, { t: T0, e: 'PreInvocation', i: 0, k: 1 });
++  applyHookEvent(state, { t: T0 + 200, e: 'PostInvocation' });
++  applyHookEvent(state, { t: T0 + 300, e: 'PreInvocation', i: 1, k: 3 });
++  applyHookEvent(state, { t: T0 + 5300, e: 'PostInvocation' });
++  const s = summarizeTelemetry(state, T0 + 6000);
++  assert.equal(s.avgTps, null);
++  assert.equal(s.lastTps, null);
++  assert.equal(s.turn.outputTokens, 5005);
++});
++
++test('telemetry estimates speed from transcript gaps without hooks', () => {
++  const state = createTelemetryState();
++  ingestTranscriptLines(state, [
++    JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: new Date(T0).toISOString() }),
++    planner(1, T0 + 1000, 300, { tool_calls: [{ name: 'edit_file', args: { TargetFile: '"/repo/src/a.ts"' } }] }),
++    generic(2, T0 + 4000),
++    planner(3, T0 + 5000, 200), // no tool calls: ends at user input, not estimated
++    JSON.stringify({ step_index: 4, type: 'USER_INPUT', created_at: new Date(T0 + 3_600_000).toISOString() }),
++  ].join('\n'));
++  const s = summarizeTelemetry(state, T0 + 3_600_000);
++  assert.equal(s.estimated, true);
++  assert.equal(Math.round(s.avgTps), 100);
++  assert.deepEqual(s.files, ['/repo/src/a.ts']);
++  assert.equal(s.model, 'gemini-test');
++  assert.equal(Math.round(s.cacheHit.percent), 90);
++});
++
++test('telemetry records large uncached prompts as cache misses', () => {
++  const state = createTelemetryState();
++  ingestTranscriptLines(state, planner(7, T0, 10, { input_tokens: 181385, cache_read_tokens: 12939 }));
++  assert.deepEqual(state.lastCacheMiss, { stepIndex: 7, tokens: 181385, at: T0 });
++});
++
++test('readAppendedLines consumes only complete lines and handles truncation', async () => {
++  const dir = await mkdtemp(path.join(tmpdir(), 'agy-tel-'));
++  try {
++    const file = path.join(dir, 'e.jsonl');
++    await writeFile(file, '{"a":1}\n{"a":2}');
++    const cursor = { path: file, offset: 0 };
++    const seen = [];
++    readAppendedLines(cursor, (text) => seen.push(text));
++    assert.deepEqual(seen, ['{"a":1}\n']);
++    assert.equal(cursor.offset, 8);
++    await appendFile(file, '\n{"a":3}\n');
++    readAppendedLines(cursor, (text) => seen.push(text));
++    assert.deepEqual(seen.slice(1), ['{"a":2}\n{"a":3}\n']);
++    await writeFile(file, '{"b":1}\n');
++    let reset = false;
++    readAppendedLines(cursor, (text) => seen.push(text), () => { reset = true; });
++    assert.equal(reset, true);
++    assert.equal(seen.at(-1), '{"b":1}\n');
++  } finally {
++    await rm(dir, { recursive: true, force: true });
++  }
++});
++
++test('TelemetryReader and loadTelemetrySummary read incrementally with a cache', async () => {
++  const dir = await mkdtemp(path.join(tmpdir(), 'agy-tel-'));
++  const prev = process.env.AGY_HUD_DATA_DIR;
++  process.env.AGY_HUD_DATA_DIR = dir;
++  try {
++    const cid = 'conv-1';
++    const transcript = path.join(dir, 'transcript.jsonl');
++    await writeFile(transcript, planner(1, T0, 400) + '\n' + planner(3, T0 + 9020, 100) + '\n');
++    const { mkdir } = await import('node:fs/promises');
++    await mkdir(path.join(dir, 'events'), { recursive: true });
++    const events = path.join(dir, 'events', `${cid}.jsonl`);
++    const evs = turnEvents();
++    await writeFile(events, evs.slice(0, 4).map((e) => JSON.stringify(e)).join('\n') + '\n');
++
++    let s = loadTelemetrySummary({ conversationId: cid, transcriptPath: transcript, now: T0 + 9500 });
++    assert.equal(Math.round(s.lastTps), 100);
++    await appendFile(events, evs.slice(4).map((e) => JSON.stringify(e)).join('\n') + '\n');
++    s = loadTelemetrySummary({ conversationId: cid, transcriptPath: transcript, now: T0 + 12000 });
++    assert.equal(Math.round(s.lastTps), 50);
++    assert.equal(s.invocationCount, 2);
++
++    const reader = new TelemetryReader(events, transcript);
++    assert.equal(reader.poll(), true);
++    assert.equal(reader.poll(), false);
++    assert.equal(reader.state.invocationCount, 2);
++  } finally {
++    if (prev === undefined) delete process.env.AGY_HUD_DATA_DIR; else process.env.AGY_HUD_DATA_DIR = prev;
++    await rm(dir, { recursive: true, force: true });
++  }
++});
++
++test('formatTurnSpeed and prompt-cache line include speed', () => {
++  assert.equal(formatTurnSpeed(null), null);
++  assert.deepEqual(formatTurnSpeed({ lastTps: 58.4, avgTps: 61.2, estimated: false }), { main: '⚡ 58 tok/s', avg: '(avg 61)' });
++  assert.deepEqual(formatTurnSpeed({ lastTps: 7.25, avgTps: null, estimated: true }), { main: '⚡ ~7.3 tok/s', avg: null });
++  const ctx = {
++    stdin: {},
++    transcript: { tools: [], agents: [], todos: [] },
++    config: { display: { showPromptCache: false, showCacheHitRate: false, showTurnSpeed: true }, colors: {} },
++    telemetry: { lastTps: 58, avgTps: 61, estimated: false },
++  };
++  assert.match(stripAnsi(renderPromptCacheLine(ctx)), /⚡ 58 tok\/s \(avg 61\)/);
++  ctx.config.display.showTurnSpeed = false;
++  assert.equal(renderPromptCacheLine(ctx), null);
++});
++
++test('hook-event.sh writes compact events, stays silent for PreToolUse and is fast', async () => {
++  const dir = await mkdtemp(path.join(tmpdir(), 'agy-hook-'));
++  try {
++    const env = { ...process.env, AGY_HUD_DATA_DIR: dir, AGY_HUD_NOTIFY: '0', TMUX_PANE: '%9' };
++    const run = (ev, payload) => spawnSync('sh', [HOOK, ev], { input: payload, env, encoding: 'utf8', cwd: HUD_DIR });
++    const pre = run('PreToolUse', JSON.stringify({
++      conversationId: 'c-1', cwd: '/w', rootConversationId: 'c-1', stepIdx: 2,
++      toolCall: { args: { CommandLine: 'echo "a" \\"conversationId\\":\\"evil\\"', name: 'inner' }, id: 'x', name: 'run_command' },
++      transcriptPath: '/t/transcript_full.jsonl',
++    }));
++    assert.equal(pre.status, 0);
++    assert.equal(pre.stdout, '', 'PreToolUse must print nothing (an empty object denies the tool)');
++    const inv = run('PreInvocation', JSON.stringify({ conversationId: 'c-1', cwd: '/w', initialNumSteps: 3, invocationNum: 1, modelName: 'm', rootConversationId: 'c-1', transcriptPath: '/t/transcript_full.jsonl' }));
++    assert.equal(inv.stdout, '{}');
++    run('PostToolUse', JSON.stringify({ conversationId: 'c-1', error: 'bad', result: 'x'.repeat(200000), rootConversationId: 'c-1', stepIdx: 2, toolCall: { args: {}, id: 'x', name: 'run_command' }, transcriptPath: '/t' }));
++    run('Stop', JSON.stringify({ conversationId: 'c-2', fullyIdle: false, rootConversationId: 'c-1', terminationReason: 'NO_TOOL_CALL' }));
++    run('PreInvocation', '{"cwd":"/nope"}');
++
++    const lines = (await readFile(path.join(dir, 'events', 'c-1.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
++    assert.equal(lines.length, 3);
++    assert.equal(lines[0].e, 'PreToolUse');
++    assert.equal(lines[0].s, 2);
++    assert.equal(lines[0].n, 'run_command');
++    assert.equal(lines[1].k, 3);
++    assert.equal(lines[2].x, true);
++    const sub = JSON.parse((await readFile(path.join(dir, 'events', 'c-2.jsonl'), 'utf8')).trim());
++    assert.equal(sub.sub, true);
++    assert.equal(sub.fi, false);
++    const meta = JSON.parse(await readFile(path.join(dir, 'sessions', 'c-1.json'), 'utf8'));
++    assert.equal(meta.pane, '%9');
++    assert.equal(meta.cwd, '/w');
++
++    const payload = JSON.stringify({ conversationId: 'c-3', rootConversationId: 'c-3', stepIdx: 1, toolCall: { args: { Path: '/a' }, id: 'x', name: 'view_file' }, transcriptPath: '/t' });
++    const started = process.hrtime.bigint();
++    for (let i = 0; i < 20; i += 1) run('PreToolUse', payload);
++    const avgMs = Number(process.hrtime.bigint() - started) / 1e6 / 20;
++    assert.ok(avgMs < 40, `hook too slow: ${avgMs.toFixed(1)}ms`);
++  } finally {
++    await rm(dir, { recursive: true, force: true });
++  }
++});
++
++test('decideStopNotification filters cancelled, subagent, busy and short turns', () => {
++  const lines = (evs) => evs.map((e) => JSON.stringify(e)).join('\n');
++  const long = turnEvents().map((e) => (e.e === 'Stop' || e.e === 'PostInvocation' || e.t > T0 + 9000 ? { ...e, t: e.t + 30000 } : e));
++  assert.equal(decideStopNotification(lines(long), 30).notify, true);
++  assert.equal(decideStopNotification(lines(turnEvents()), 30).reason, 'short');
++  assert.equal(decideStopNotification(lines(turnEvents()), 0).notify, true);
++  const withStop = (patch) => lines([...turnEvents().slice(0, -1), { ...turnEvents().at(-1), ...patch }]);
++  assert.equal(decideStopNotification(withStop({ r: 'USER_CANCELED' }), 0).reason, 'cancelled');
++  assert.equal(decideStopNotification(withStop({ fi: false }), 0).reason, 'background-busy');
++  assert.equal(decideStopNotification(withStop({ sub: true }), 0).reason, 'subagent');
++  assert.equal(decideStopNotification('', 0).reason, 'no-stop');
++});
++
++test('sendNotification uses configured channels only', () => {
++  const calls = [];
++  const deps = {
++    writeTty: (tty, data) => calls.push(['tty', tty, data]),
++    spawnDetached: (cmd, args, env) => calls.push([cmd, args, env?.AGY_NOTIFY_MSG]),
++  };
++  const cfg = { enabled: true, minTurnSeconds: 30, bell: true, tmuxMessage: true, onConfirmPending: true, command: 'echo hi' };
++  const sent = sendNotification(cfg, { title: 'agy · p', message: 'done · 1m', pane: '%3', tty: '/dev/pts/9' }, deps);
++  assert.deepEqual(sent, ['bell', 'tmux', 'command']);
++  assert.deepEqual(calls[0], ['tty', '/dev/pts/9', '\x07']);
++  assert.equal(calls[1][0], 'tmux');
++  assert.equal(calls[2][2], 'done · 1m');
++  calls.length = 0;
++  assert.deepEqual(sendNotification({ ...cfg, bell: false, tmuxMessage: true, command: '' }, { title: 't', message: 'm', pane: null, tty: '/dev/pts/1' }, deps), []);
++});
++
++test('formatTitle shows state, project and confirmation', () => {
++  assert.equal(formatTitle({ cwd: '/home/u/code/med_agent', agent_state: 'working', conversation_title: 'Fix tests' }), '⏳ med_agent · Fix tests');
++  assert.equal(formatTitle({ cwd: '/x/p/', agent_state: 'idle' }), '✅ p · idle');
++  assert.equal(formatTitle({ workspace: { project_dir: '/r/app' }, agent_state: 'tool_use', tool_confirmation_pending: true }), '❓ app · confirm?');
++  const long = formatTitle({ cwd: '/p', agent_state: 'idle', conversation_title: 'x'.repeat(200) });
++  assert.equal(Array.from(long).length, 60);
++  assert.equal(formatTitle({ cwd: '/p', agent_state: 'idle', conversation_title: 'a\u001b[31mb\nc' }), '✅ p · a [31mb c');
++});
++
++test('watch renderFrame fits the requested size and shows live activity', () => {
++  const state = createTelemetryState();
++  ingestTranscriptLines(state, planner(1, T0, 400, { tool_calls: [{ name: 'edit_file', args: { TargetFile: '/repo/src/very/long/path/to/some/deeply/nested/file_name.ts' } }] }));
++  for (const ev of turnEvents().slice(0, 2)) applyHookEvent(state, ev);
++  const summary = summarizeTelemetry(state, T0 + 12000);
++  const model = {
++    session: { cid: 'c', cwd: '/repo', pane: '%1', title: '中文标题很长很长很长很长很长很长', model: 'Gemini', agentState: 'tool_use', confirmPending: false, contextUsedTokens: 200000, contextWindowSize: 1000000, contextPercent: 20, statusTs: T0 },
++    summary,
++    followLabel: 'pane %1',
++    lang: 'en',
++    cacheTtlSeconds: 300,
++    contextWindowCap: 512000,
++    files: [
++      { path: '/repo/src/very/long/path/to/some/deeply/nested/file_name.ts', display: 'src/very/long/path/to/some/deeply/nested/file_name.ts', touched: true, status: 'M', added: 12, removed: 3 },
++      { path: '/repo/README.md', display: 'README.md', touched: false, status: '?', added: null, removed: null },
++    ],
++    quota: [
++      { pool: 'Claude', window: '5h', remaining: 14, resetInSeconds: 7800, current: true },
++      { pool: 'Claude', window: '7d', remaining: 82, resetInSeconds: 600000, current: true },
++      { pool: 'Gemini', window: '7d', remaining: 2, resetInSeconds: 59000, current: false },
++    ],
++    agents: [{
++      cid: 'sub-1', prompt: 'Find all callers of foo and summarize', model: 'gemini-4-neon-low', startedAt: T0,
++      summary: { ...summary, activity: { kind: 'generating', since: T0 + 10000 } },
++    }],
++  };
++  for (const tab of ['overview', 'files', 'agents']) {
++    for (const [w, h] of [[52, 30], [80, 20], [30, 12]]) {
++      const frame = renderFrame({ ...model, tab }, w, h, T0 + 12000);
++      assert.equal(frame.length, h);
++      for (const line of frame) assert.ok(displayWidth(line) <= w - 2, `${tab}: line too wide (${displayWidth(line)} > ${w - 2}): ${stripAnsi(line)}`);
++    }
++  }
++  const text = stripAnsi(renderFrame(model, 60, 34, T0 + 12000).join('\n'));
++  assert.match(text, /running run_command 8s/);
++  assert.match(text, /npm test/);
++  assert.match(text, /200k\/512k 39%/);
++  assert.match(text, /Quota\s+Claude\s+5h 14% 2h10m · 7d 82%/);
++  assert.match(text, /file_name\.ts\s+\+12 -3/);
++  assert.match(text, /Agents\s+1 running/);
++  const filesTab = stripAnsi(renderFrame({ ...model, tab: 'files', selected: 1 }, 60, 20, T0 + 12000).join('\n'));
++  assert.match(filesTab, /other changes/);
++  assert.match(filesTab, /\? README\.md/);
++  const agentsTab = stripAnsi(renderFrame({ ...model, tab: 'agents' }, 60, 20, T0 + 12000).join('\n'));
++  assert.match(agentsTab, /gemini-4-neon-low generating/);
++  assert.match(agentsTab, /Find all callers of foo/);
++  const agentPreview = stripAnsi(renderFrame({ ...model, tab: 'agents', preview: { type: 'agent', cid: 'sub-1', scroll: 0, wrap: true } }, 60, 20, T0 + 12000).join('\n'));
++  assert.match(agentPreview, /Task:/);
++  const doc = { title: '/repo/a.ts', kind: 'file', lines: Array.from({ length: 100 }, (_, i) => `${i + 1} line`) };
++  const filePreview = stripAnsi(renderFrame({ ...model, tab: 'files', preview: { type: 'file', doc, scroll: 10, wrap: false } }, 60, 20, T0 + 12000).join('\n'));
++  assert.match(filePreview, /^ 11 line$/m);
++  assert.match(filePreview, /11-25\/100/);
++  const empty = stripAnsi(renderFrame({ ...model, session: null, summary: null }, 40, 10).join('\n'));
++  assert.match(empty, /waiting for an agy session/);
++});
++
++test('watch helpers: truncateLeft, sparkline, pickSession', () => {
++  assert.equal(truncateLeft('/a/b/c/file.ts', 8), '…file.ts');
++  assert.equal(truncateLeft('short', 10), 'short');
++  assert.equal(sparkline([1, 2, 4, 8], 10), '▂▃▅█');
++  assert.equal(sparkline([], 5), '');
++  const sessions = [
++    { cid: 'a', root: null, cwd: '/w/p', pane: '%1', transcript: null, ts: 10, status: null },
++    { cid: 'b', root: null, cwd: '/w/p', pane: '%2', transcript: null, ts: 20, status: null },
++    { cid: 'c', root: null, cwd: '/w/q', pane: null, transcript: null, ts: 30, status: null },
++  ];
++  assert.equal(pickSession(sessions, { pane: '%1', cwd: '/w/p' }).cid, 'a');
++  assert.equal(pickSession(sessions, { cwd: '/w/p' }).cid, 'b');
++  assert.equal(pickSession(sessions, { cwd: '/w/p/sub' }).cid, 'b');
++  assert.equal(pickSession(sessions, {}).cid, 'c');
++  // Interactive sessions (status snapshot) win over newer headless runs in the same pane.
++  const withHeadless = [...sessions, { cid: 'h', root: null, cwd: '/tmp', pane: '%1', transcript: null, ts: 99, status: null }];
++  withHeadless[0] = { ...withHeadless[0], status: { cid: 'a' } };
++  assert.equal(pickSession(withHeadless, { pane: '%1' }).cid, 'a');
++  assert.equal(pickSession(sessions, { pane: '%7', cwd: '/elsewhere' }), null);
++  assert.equal(pickSession(sessions, { conversation: 'a' }).cid, 'a');
++});
++
++test('hook-event.sh is valid POSIX sh', () => {
++  execFileSync('sh', ['-n', HOOK]);
++  execFileSync('sh', ['-n', path.join(HUD_DIR, 'bin', 'agy-side')]);
++  execFileSync('sh', ['-n', path.join(HUD_DIR, 'bin', 'agyx')]);
++});
++
++test('buildQuotaRows maps pools/windows and marks the current model pool', () => {
++  const now = Date.parse('2026-12-12T05:00:00Z');
++  const status = {
++    ts: now - 60_000,
++    model: 'Claude Opus 5.5 (High)',
++    quota: {
++      '3p-5h': { remaining_fraction: 0.14, reset_in_seconds: 7800 },
++      '3p-weekly': { remaining_fraction: 0.82, reset_time: '2026-12-19T05:00:00Z' },
++      'gemini-weekly': { remaining_fraction: 0.016, reset_in_seconds: 59000 },
++      'gemini-5h': { remaining_fraction: 0.97, reset_in_seconds: 100, disabled: true },
++    },
++  };
++  const rows = buildQuotaRows(status, now);
++  assert.equal(rows.length, 3);
++  const c5 = rows.find((r) => r.pool === 'Claude' && r.window === '5h');
++  assert.equal(c5.current, true);
++  assert.equal(Math.round(c5.remaining), 14);
++  assert.equal(c5.resetInSeconds, 7740); // drift-corrected
++  assert.equal(rows.find((r) => r.pool === 'Claude' && r.window === '7d').resetInSeconds, 7 * 86400);
++  assert.equal(rows.find((r) => r.pool === 'Gemini').current, false);
++  const lines = quotaLines(rows).map(stripAnsi);
++  assert.match(lines[0], /^Claude\s+5h 14% 2h09m · 7d 82% 7d0h$/);
++  assert.match(lines[1], /^Gemini\s+7d 2%/);
++  assert.deepEqual(buildQuotaRows(null, now), []);
++});
++
++test('buildFileRows lists touched files first, then other repo changes', () => {
++  const git = {
++    cwdRepo: '/repo',
++    info: new Map([
++      ['/repo/a.ts', { status: 'M', added: 3, removed: 1, repo: '/repo' }],
++      ['/repo/z.md', { status: '?', added: null, removed: null, repo: '/repo' }],
++      ['/other/x.ts', { status: 'M', added: 1, removed: 0, repo: '/other' }],
++    ]),
++  };
++  const rows = buildFileRows(['/repo/a.ts', '/other/x.ts', '/repo/missing-temp.ts'], git, '/repo');
++  assert.deepEqual(rows.map((r) => [r.display, r.touched, r.status]), [
++    ['a.ts', true, 'M'],
++    ['other/x.ts', true, 'M'],
++    ['z.md', false, '?'],
++  ]);
++});
++
++test('colorizeDiff drops headers and colors hunks', () => {
++  const lines = colorizeDiff('diff --git a/x b/x\nnew file mode 100644\nindex 0..1\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+hello\n-bye\n ctx\n').map(stripAnsi);
++  assert.deepEqual(lines, ['@@ -0,0 +1 @@', '+hello', '-bye', ' ctx']);
++});
++
++test('extractPrompt reads user requests and subagent task messages', async () => {
++  const { extractPrompt } = await import('../dist/telemetry.js');
++  assert.equal(extractPrompt(JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>\nFix  the tests\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x' })), 'Fix the tests');
++  assert.equal(extractPrompt(JSON.stringify({ type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=abc priority=HIGH content=Run `ls` and report.\n</SYSTEM_MESSAGE>' })), 'Run `ls` and report.');
++  assert.equal(extractPrompt('not json'), null);
++});

@@ -16,7 +16,16 @@ REPO_URL="$(git -C "$HUD_DIR" remote get-url origin)"
 BASE_COMMIT="$(git -C "$HUD_DIR" rev-parse HEAD)"
 mkdir -p "$SCRIPT_DIR/agy-hud"
 printf 'REPO=%s\nBASE_COMMIT=%s\n' "$REPO_URL" "$BASE_COMMIT" > "$SCRIPT_DIR/agy-hud/UPSTREAM"
-git -C "$HUD_DIR" diff -- src/ tests/ > "$SCRIPT_DIR/agy-hud/agy-hud-diy.patch"
+HUD_PATCH_PATHS="src tests scripts bin hooks.json"
+# Tracked changes + brand-new (untracked) files, so new modules/scripts travel too.
+{
+  # shellcheck disable=SC2086
+  git -C "$HUD_DIR" diff -- $HUD_PATCH_PATHS
+  # shellcheck disable=SC2086
+  git -C "$HUD_DIR" ls-files --others --exclude-standard -- $HUD_PATCH_PATHS | LC_ALL=C sort | while IFS= read -r f; do
+    git -C "$HUD_DIR" diff --no-index -- /dev/null "$f" || true
+  done
+} > "$SCRIPT_DIR/agy-hud/agy-hud-diy.patch"
 
 echo "==> Syncing agy-hud config.json..."
 cp "$CONFIG_DIR/plugins/agy-hud/config.json" "$SCRIPT_DIR/agy-hud/config.json"
@@ -56,7 +65,7 @@ const os = require('node:os');
 const [srcPath, dstPath] = process.argv.slice(2);
 const raw = JSON.parse(fs.readFileSync(srcPath, 'utf8'));
 
-const DROP_KEYS = new Set(['statusLine', 'trustedWorkspaces', 'gcp']);
+const DROP_KEYS = new Set(['statusLine', 'title', 'trustedWorkspaces', 'gcp']);
 const homeDir = os.homedir();
 const isLocalPathRule = (rule) => {
   if (typeof rule !== 'string') return false;

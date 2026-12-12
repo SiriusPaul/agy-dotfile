@@ -2,7 +2,7 @@
   "agentMode": "plan",
   "altScreenMode": "always",
   "colorScheme": "winter pine",
-  "model": "Orchestrator (Neon)",
+  "model": "Claude Opus 5.5 (High)",
   "orchestrator": {
     "planner": "Gemini 4 Neon (XHigh)"
   },

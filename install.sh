@@ -42,7 +42,8 @@ else
     git -C "$HUD_DIR" fetch --depth 1 origin "$BASE_COMMIT" || git -C "$HUD_DIR" fetch origin
   fi
   git -C "$HUD_DIR" reset --hard "$BASE_COMMIT"
-  git -C "$HUD_DIR" clean -fd src tests
+  git -C "$HUD_DIR" clean -fd src tests scripts bin
+  rm -f "$HUD_DIR/hooks.json"
 fi
 
 git -C "$HUD_DIR" apply --check "$SCRIPT_DIR/agy-hud/agy-hud-diy.patch"
@@ -53,6 +54,60 @@ echo "==> Building agy-hud..."
 
 echo "==> Installing agy-hud statusline wrapper..."
 ANTIGRAVITY_CONFIG_DIR="$CONFIG_DIR" node "$HUD_DIR/scripts/install-statusline.mjs"
+
+echo "==> Installing agy-hud title wrapper, hooks and sidebar launchers..."
+chmod +x "$HUD_DIR/scripts/hook-event.sh" "$HUD_DIR/bin/agy-side" "$HUD_DIR/bin/agyx" 2>/dev/null || true
+ANTIGRAVITY_CONFIG_DIR="$CONFIG_DIR" node "$HUD_DIR/scripts/install-title.mjs"
+LOCAL_BIN="${AGY_LOCAL_BIN:-$HOME/.local/bin}"
+mkdir -p "$LOCAL_BIN"
+ln -sfn "$HUD_DIR/bin/agy-side" "$LOCAL_BIN/agy-side"
+ln -sfn "$HUD_DIR/bin/agyx" "$LOCAL_BIN/agyx"
+
+# agy-side / agyx are real scripts (symlinked into $LOCAL_BIN), not aliases.
+# Make sure $LOCAL_BIN is on PATH via an idempotent, marked block in the shell rc.
+SHELL_RC="${AGY_SHELL_RC:-$HOME/.bashrc}"
+if [ "${AGY_SKIP_SHELL_RC:-0}" != "1" ]; then
+  echo "==> Updating $SHELL_RC (agy-dotfiles block)..."
+  touch "$SHELL_RC"
+  RC_BLOCK_TMP="$(mktemp)"
+  cat > "$RC_BLOCK_TMP" <<RCEOF
+# >>> agy-dotfiles >>>
+# Managed by agy-dotfiles/install.sh (re-run safe; uncommented alias/width lines are kept).
+case ":\$PATH:" in
+  *":$LOCAL_BIN:"*) ;;
+  *) export PATH="$LOCAL_BIN:\$PATH" ;;
+esac
+# agyx = agy + live sidebar (tmux). Uncomment to make it the default:
+# alias agy='agyx'
+# export AGY_SIDE_WIDTH=52   # sidebar width in tmux (columns)
+# <<< agy-dotfiles <<<
+RCEOF
+  node - "$SHELL_RC" "$RC_BLOCK_TMP" <<'NODEEOF'
+const fs = require('node:fs');
+const [rcPath, blockPath] = process.argv.slice(2);
+const block = fs.readFileSync(blockPath, 'utf8').trimEnd();
+const rc = fs.readFileSync(rcPath, 'utf8');
+const re = /# >>> agy-dotfiles >>>[\s\S]*?# <<< agy-dotfiles <<<\n?/;
+let next;
+if (re.test(rc)) {
+  // Keep user-uncommented lines (alias / width) from the previous block.
+  const prev = rc.match(re)[0];
+  let merged = block;
+  for (const line of ["alias agy='agyx'", 'export AGY_SIDE_WIDTH=']) {
+    const kept = prev.split('\n').find((l) => l.startsWith(line));
+    if (kept) merged = merged.split('\n').map((l) => (l.replace(/^# /, '').startsWith(line) ? kept : l)).join('\n');
+  }
+  next = rc.replace(re, `${merged}\n`);
+} else {
+  next = `${rc.replace(/\n*$/, '')}${rc.trim() ? '\n\n' : ''}${block}\n`;
+}
+if (next !== rc) fs.writeFileSync(rcPath, next);
+NODEEOF
+  rm -f "$RC_BLOCK_TMP"
+  echo "    (open a new shell or run: source $SHELL_RC)"
+else
+  case ":$PATH:" in *":$LOCAL_BIN:"*) ;; *) echo "Note: add $LOCAL_BIN to PATH to use agy-side / agyx." ;; esac
+fi
 
 echo "==> Step B: Copying agy-hud config.json..."
 mkdir -p "$CONFIG_DIR/plugins/agy-hud"
@@ -140,7 +195,7 @@ if (fs.existsSync(dstPath)) {
   }
 }
 
-const PRESERVE_LOCAL_KEYS = new Set(['statusLine', 'trustedWorkspaces', 'gcp']);
+const PRESERVE_LOCAL_KEYS = new Set(['statusLine', 'title', 'trustedWorkspaces', 'gcp']);
 const merged = { ...existing };
 
 for (const [key, val] of Object.entries(template)) {
@@ -179,6 +234,11 @@ if ! command -v rg >/dev/null 2>&1; then
   echo "Note: 'rg' (ripgrep) not found on PATH. fast-io prefers rg; install ripgrep for best performance."
 fi
 
+echo "Note: agy-hud hooks load when agy starts: restart running agy sessions."
+echo "Note: VS Code terminal tab titles need (local VS Code settings.json):"
+echo '  "terminal.integrated.tabs.title": "${process}${separator}${sequence}"'
+echo "Note: VS Code one-key sidebar (keybindings.json):"
+echo '  { "key": "ctrl+alt+h", "when": "terminalFocus", "command": "runCommands", "args": { "commands": ["workbench.action.terminal.split", { "command": "workbench.action.terminal.sendSequence", "args": { "text": "agy-side\r" } }] } }'
 echo "Note: For comfortable line spacing in VS Code integrated terminal, add:"
 echo '  "terminal.integrated.lineHeight": 1.25'
 echo "to your local VS Code User settings.json."
