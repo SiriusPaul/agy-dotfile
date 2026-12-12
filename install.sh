@@ -5,6 +5,38 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CONFIG_DIR="${ANTIGRAVITY_CONFIG_DIR:-$HOME/.gemini/antigravity-cli}"
 PLUGINS_DIR="${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}"
 AGENTS_SKILLS_DIR="${AGY_AGENTS_SKILLS_DIR:-$HOME/.agents/skills}"
+WITH_SUPERVISOR_SKILLS="${AGY_WITH_SUPERVISOR_SKILLS:-0}"
+
+for arg in "$@"; do
+  case "$arg" in
+    --with-supervisor-skills)
+      WITH_SUPERVISOR_SKILLS=1
+      ;;
+    -h|--help)
+      cat <<'HELP'
+Usage: ./install.sh [options]
+
+Installs agyX (live interactive sidebar, hook telemetry, compact HUD, title/notify,
+and fast-io rules) into Antigravity CLI.
+
+Options:
+  --with-supervisor-skills  Also install the optional HKUST DIAL supervisor-skills
+                            research plugin and link skills to ~/.agents/skills.
+  -h, --help                Show this help message.
+
+Environment variables:
+  AGY_WITH_SUPERVISOR_SKILLS=1  Same as --with-supervisor-skills
+  AGY_SKIP_SHELL_RC=1           Skip updating ~/.bashrc (or AGY_SHELL_RC)
+  AGY_SKIP_TMUX_CONF=1          Skip updating ~/.tmux.conf (or AGY_TMUX_CONF)
+HELP
+      exit 0
+      ;;
+    *)
+      echo "Error: unknown option '$arg' (use --help for usage)." >&2
+      exit 1
+      ;;
+  esac
+done
 
 for cmd in git node npm; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -67,12 +99,12 @@ ln -sfn "$HUD_DIR/bin/agyx" "$LOCAL_BIN/agyx"
 # Make sure $LOCAL_BIN is on PATH via an idempotent, marked block in the shell rc.
 SHELL_RC="${AGY_SHELL_RC:-$HOME/.bashrc}"
 if [ "${AGY_SKIP_SHELL_RC:-0}" != "1" ]; then
-  echo "==> Updating $SHELL_RC (agy-dotfiles block)..."
+  echo "==> Updating $SHELL_RC (agyX PATH block)..."
   touch "$SHELL_RC"
   RC_BLOCK_TMP="$(mktemp)"
   cat > "$RC_BLOCK_TMP" <<RCEOF
-# >>> agy-dotfiles >>>
-# Managed by agy-dotfiles/install.sh (re-run safe; uncommented alias/width lines are kept).
+# >>> agy-x >>>
+# Managed by agyX/install.sh (re-run safe; uncommented alias/width lines are kept).
 case ":\$PATH:" in
   *":$LOCAL_BIN:"*) ;;
   *) export PATH="$LOCAL_BIN:\$PATH" ;;
@@ -80,14 +112,14 @@ esac
 # agyx = agy + live sidebar (tmux). Uncomment to make it the default:
 # alias agy='agyx'
 # export AGY_SIDE_WIDTH=52   # sidebar width in tmux (columns)
-# <<< agy-dotfiles <<<
+# <<< agy-x <<<
 RCEOF
   node - "$SHELL_RC" "$RC_BLOCK_TMP" <<'NODEEOF'
 const fs = require('node:fs');
 const [rcPath, blockPath] = process.argv.slice(2);
 const block = fs.readFileSync(blockPath, 'utf8').trimEnd();
 const rc = fs.readFileSync(rcPath, 'utf8');
-const re = /# >>> agy-dotfiles >>>[\s\S]*?# <<< agy-dotfiles <<<\n?/;
+const re = /# >>> agy-(?:dotfiles|x) >>>[\s\S]*?# <<< agy-(?:dotfiles|x) <<<\n?/;
 let next;
 if (re.test(rc)) {
   // Keep user-uncommented lines (alias / width) from the previous block.
@@ -113,19 +145,19 @@ fi
 TMUX_CONF="${AGY_TMUX_CONF:-$HOME/.tmux.conf}"
 TMUX_BIND_CMD="$LOCAL_BIN/agy-side --toggle -t '#{pane_id}'"
 if [ "${AGY_SKIP_TMUX_CONF:-0}" != "1" ] && command -v tmux >/dev/null 2>&1; then
-  echo "==> Updating $TMUX_CONF (agy-dotfiles block: prefix+b toggles the sidebar)..."
+  echo "==> Updating $TMUX_CONF (agyX block: prefix+b toggles the sidebar)..."
   touch "$TMUX_CONF"
   node - "$TMUX_CONF" "$TMUX_BIND_CMD" <<'NODEEOF'
 const fs = require('node:fs');
 const [confPath, cmd] = process.argv.slice(2);
 const block = [
-  '# >>> agy-dotfiles >>>',
-  '# Managed by agy-dotfiles/install.sh: prefix+b opens / collapses / expands the agy-hud sidebar.',
+  '# >>> agy-x >>>',
+  '# Managed by agyX/install.sh: prefix+b opens / collapses / expands the agyX sidebar.',
   `bind-key b run-shell "${cmd}"`,
-  '# <<< agy-dotfiles <<<',
+  '# <<< agy-x <<<',
 ].join('\n');
 const conf = fs.readFileSync(confPath, 'utf8');
-const re = /# >>> agy-dotfiles >>>[\s\S]*?# <<< agy-dotfiles <<<\n?/;
+const re = /# >>> agy-(?:dotfiles|x) >>>[\s\S]*?# <<< agy-(?:dotfiles|x) <<<\n?/;
 const next = re.test(conf)
   ? conf.replace(re, `${block}\n`)
   : `${conf.replace(/\n*$/, '')}${conf.trim() ? '\n\n' : ''}${block}\n`;
@@ -144,44 +176,31 @@ mkdir -p "$PLUGINS_DIR/fast-io/rules"
 cp "$SCRIPT_DIR/plugins/fast-io/plugin.json" "$PLUGINS_DIR/fast-io/plugin.json"
 cp "$SCRIPT_DIR/plugins/fast-io/rules/AGENTS.md" "$PLUGINS_DIR/fast-io/rules/AGENTS.md"
 
-echo "==> Step C2: Installing supervisor-skills plugin & linking to $AGENTS_SKILLS_DIR..."
-eval "$(
-  # shellcheck source=/dev/null
-  . "$SCRIPT_DIR/plugins/supervisor-skills/UPSTREAM"
-  printf 'SUP_REPO=%q\nSUP_HTTPS_REPO=%q\nSUP_COMMIT=%q\nSUP_SPARSE_PATHS=%q\n' \
-    "$REPO" "$HTTPS_REPO" "$BASE_COMMIT" "$SPARSE_PATHS"
-)"
-SUP_PRIMARY_URL="${SUPERVISOR_SKILLS_REPO_OVERRIDE:-$SUP_REPO}"
-SUP_DIR="$PLUGINS_DIR/supervisor-skills"
+if [ "$WITH_SUPERVISOR_SKILLS" = "1" ]; then
+  echo "==> Step C2 (optional): Installing supervisor-skills plugin & linking to $AGENTS_SKILLS_DIR..."
+  eval "$(
+    # shellcheck source=/dev/null
+    . "$SCRIPT_DIR/plugins/supervisor-skills/UPSTREAM"
+    printf 'SUP_REPO=%q\nSUP_HTTPS_REPO=%q\nSUP_COMMIT=%q\nSUP_SPARSE_PATHS=%q\n' \
+      "$REPO" "$HTTPS_REPO" "$BASE_COMMIT" "$SPARSE_PATHS"
+  )"
+  SUP_PRIMARY_URL="${SUPERVISOR_SKILLS_REPO_OVERRIDE:-$SUP_REPO}"
+  SUP_DIR="$PLUGINS_DIR/supervisor-skills"
 
-fetch_sparse_commit() {
-  local dir="$1"
-  local commit="$2"
-  git -C "$dir" fetch --depth 1 --filter=blob:none origin "$commit" 2>/dev/null \
-    || git -C "$dir" fetch --depth 1 origin "$commit" 2>/dev/null
-}
+  fetch_sparse_commit() {
+    local dir="$1"
+    local commit="$2"
+    git -C "$dir" fetch --depth 1 --filter=blob:none origin "$commit" 2>/dev/null \
+      || git -C "$dir" fetch --depth 1 origin "$commit" 2>/dev/null
+  }
 
-if [ ! -d "$SUP_DIR/.git" ]; then
-  mkdir -p "$SUP_DIR"
-  git -C "$SUP_DIR" init -b main
-  git -C "$SUP_DIR" remote add origin "$SUP_PRIMARY_URL"
-  git -C "$SUP_DIR" sparse-checkout init --cone
-  # shellcheck disable=SC2086
-  git -C "$SUP_DIR" sparse-checkout set $SUP_SPARSE_PATHS
-  if ! fetch_sparse_commit "$SUP_DIR" "$SUP_COMMIT"; then
-    if [ -z "${SUPERVISOR_SKILLS_REPO_OVERRIDE:-}" ]; then
-      git -C "$SUP_DIR" remote set-url origin "$SUP_HTTPS_REPO"
-      fetch_sparse_commit "$SUP_DIR" "$SUP_COMMIT"
-    else
-      exit 1
-    fi
-  fi
-  git -C "$SUP_DIR" checkout -B main FETCH_HEAD
-else
-  git -C "$SUP_DIR" sparse-checkout init --cone
-  # shellcheck disable=SC2086
-  git -C "$SUP_DIR" sparse-checkout set $SUP_SPARSE_PATHS
-  if ! git -C "$SUP_DIR" cat-file -e "${SUP_COMMIT}^{commit}" 2>/dev/null; then
+  if [ ! -d "$SUP_DIR/.git" ]; then
+    mkdir -p "$SUP_DIR"
+    git -C "$SUP_DIR" init -b main
+    git -C "$SUP_DIR" remote add origin "$SUP_PRIMARY_URL"
+    git -C "$SUP_DIR" sparse-checkout init --cone
+    # shellcheck disable=SC2086
+    git -C "$SUP_DIR" sparse-checkout set $SUP_SPARSE_PATHS
     if ! fetch_sparse_commit "$SUP_DIR" "$SUP_COMMIT"; then
       if [ -z "${SUPERVISOR_SKILLS_REPO_OVERRIDE:-}" ]; then
         git -C "$SUP_DIR" remote set-url origin "$SUP_HTTPS_REPO"
@@ -190,20 +209,37 @@ else
         exit 1
       fi
     fi
+    git -C "$SUP_DIR" checkout -B main FETCH_HEAD
+  else
+    git -C "$SUP_DIR" sparse-checkout init --cone
+    # shellcheck disable=SC2086
+    git -C "$SUP_DIR" sparse-checkout set $SUP_SPARSE_PATHS
+    if ! git -C "$SUP_DIR" cat-file -e "${SUP_COMMIT}^{commit}" 2>/dev/null; then
+      if ! fetch_sparse_commit "$SUP_DIR" "$SUP_COMMIT"; then
+        if [ -z "${SUPERVISOR_SKILLS_REPO_OVERRIDE:-}" ]; then
+          git -C "$SUP_DIR" remote set-url origin "$SUP_HTTPS_REPO"
+          fetch_sparse_commit "$SUP_DIR" "$SUP_COMMIT"
+        else
+          exit 1
+        fi
+      fi
+    fi
+    git -C "$SUP_DIR" reset --hard "$SUP_COMMIT"
   fi
-  git -C "$SUP_DIR" reset --hard "$SUP_COMMIT"
-fi
 
-cp "$SCRIPT_DIR/plugins/supervisor-skills/plugin.json" "$SUP_DIR/plugin.json"
+  cp "$SCRIPT_DIR/plugins/supervisor-skills/plugin.json" "$SUP_DIR/plugin.json"
 
-mkdir -p "$AGENTS_SKILLS_DIR"
-for parent in $SUP_SPARSE_PATHS; do
-  [ -d "$SUP_DIR/$parent" ] || continue
-  for skill_dir in "$SUP_DIR/$parent"/*; do
-    [ -f "$skill_dir/SKILL.md" ] || continue
-    ln -sfn "$skill_dir" "$AGENTS_SKILLS_DIR/$(basename "$skill_dir")"
+  mkdir -p "$AGENTS_SKILLS_DIR"
+  for parent in $SUP_SPARSE_PATHS; do
+    [ -d "$SUP_DIR/$parent" ] || continue
+    for skill_dir in "$SUP_DIR/$parent"/*; do
+      [ -f "$skill_dir/SKILL.md" ] || continue
+      ln -sfn "$skill_dir" "$AGENTS_SKILLS_DIR/$(basename "$skill_dir")"
+    done
   done
-done
+else
+  echo "==> Step C2: Skipping optional supervisor-skills plugin (pass --with-supervisor-skills to install)."
+fi
 
 echo "==> Step D: Merging settings.template.json into $CONFIG_DIR/settings.json..."
 node - "$SCRIPT_DIR/settings.template.json" "$CONFIG_DIR/settings.json" <<'EOF'
@@ -253,7 +289,9 @@ EOF
 echo "==> Step E: Verification..."
 if command -v agy >/dev/null 2>&1; then
   agy plugin validate "$PLUGINS_DIR/fast-io" || echo "Warning: agy plugin validate failed for fast-io (ignoring on older CLI)" >&2
-  agy plugin validate "$PLUGINS_DIR/supervisor-skills" || echo "Warning: agy plugin validate failed for supervisor-skills (ignoring on older CLI)" >&2
+  if [ "$WITH_SUPERVISOR_SKILLS" = "1" ] || [ -d "$PLUGINS_DIR/supervisor-skills" ]; then
+    agy plugin validate "$PLUGINS_DIR/supervisor-skills" || echo "Warning: agy plugin validate failed for supervisor-skills (ignoring on older CLI)" >&2
+  fi
 fi
 
 if ! command -v rg >/dev/null 2>&1; then
@@ -268,4 +306,4 @@ echo '  { "key": "ctrl+alt+h", "when": "terminalFocus", "command": "runCommands"
 echo "Note: For comfortable line spacing in VS Code integrated terminal, add:"
 echo '  "terminal.integrated.lineHeight": 1.25'
 echo "to your local VS Code User settings.json."
-echo "==> agy-dotfiles installation complete!"
+echo "==> agyX installation complete!"
